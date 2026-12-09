@@ -1,0 +1,770 @@
+#!/usr/bin/env python3
+"""
+build.py — 依段落標註，用公司排版規範重建文件，並產出檢查報告。
+
+用法：
+  python3 build.py <extract 輸出的 .json> <labels .json> <輸出 .docx>
+
+labels.json 格式：
+{
+  "doc_type": "規範類" | "一般書表" | null,
+  "paragraphs": [ {"i": 0, "role": "group"}, {"i": 1, "role": "title"}, ... ],
+  "tables": [ {"t": 0, "header_rows": 2} ],
+  "attachments": [ {"start_i": 40, "no": 1} ]
+}
+role：group(集團名稱) / title(表單名稱) / att_title(附件標題) / date(制定、修訂日期) / h1~h5 / body / flag(超過五級等需人工處理) / skip(刪除)
+未列出的段落視為 body；空白段落依 DROP_EMPTY 處理。
+
+產出：<輸出>.docx（檢查結果以 Word 註解標在段落旁）與 <輸出>_檢查報告.md
+"""
+# ===================== 可調整參數（依 Excel 排版規則） =====================
+FONT_EA = "標楷體"
+FONT_LATIN = "Times New Roman"
+SIZE_TITLE = 14          # 公司/表單名稱
+SIZE_BODY = 12           # 一級標題、內文
+SIZE_SMALL = 10          # 制定/修訂日期、頁碼
+PAGE_W_CM, PAGE_H_CM = 21.0, 29.7
+MARGIN_CM = 2.0
+HEADER_FOOTER_CM = 1.5
+AFTER_LINES = 0.5        # 與後段距離（行）
+TABLE_WIDTH_CM = 17.0
+TABLE_HEADER_FILL = "E7E6E6"
+DATE_ALIGN = "right"     # 制定日期對齊：left/center/right（Excel 未規定，預設靠右）
+DROP_EMPTY = True        # 刪除空白段落（間距改由段後 0.5 行處理）
+GROUP_NAME_REGULATION = ""  # 規範類文件第一行應有的集團全名；留空則不檢查集團名稱
+COMMENT_AUTHOR = "排版檢查"
+SOFFICE_PATH = ""          # LibreOffice 的 soffice 完整路徑；留空則自動尋找
+# 各級：(編號格式, 編號文字, 凸排 cm, 左縮排 cm)  — 一律用公分；左縮排為編號起點，折行對齊在 左縮排 + 凸排
+# 數值由規範字元數以 12 號字換算（1 字元 = 0.42 cm）
+LEVELS = {
+    1: ("ideographLegalTraditional", "%1、", 1.06, 0),
+    2: ("taiwaneseCountingThousand", "%2、", 0.85, 0.42),
+    3: ("taiwaneseCountingThousand", "(%3)", 0.85, 0.85),
+    4: ("decimal", "%4.", 0.42, 1.27),
+    5: ("decimal", "(%5)", 0.42, 1.69),
+}
+# 編號後接 tab 或直接接文字（編號寬度≥凸排時用 nothing，避免 tab 跳到下一個定位點造成大空白；編號比凸排窄時用 tab 對齊）
+LEVEL_SUFFIX = {1: "tab", 2: "nothing", 3: "nothing", 4: "tab", 5: "nothing"}
+BODY_FIRST_LINE_CM = 0.85   # 各級內文首行縮排
+HEADING_BOLD = {1: True, 2: False, 3: False, 4: False, 5: False}
+# ========================================================================
+
+import copy, io, json, os, re, subprocess, sys, tempfile
+from docx import Document
+from docx.shared import Cm, Pt
+from docx.oxml import parse_xml
+from docx.oxml.ns import qn as _qn, nsdecls
+
+_EXTRA_NS = {"mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+             "c": "http://schemas.openxmlformats.org/drawingml/2006/chart"}
+
+
+def qn(tag):
+    p, t = tag.split(":")
+    return "{%s}%s" % (_EXTRA_NS[p], t) if p in _EXTRA_NS else _qn(tag)
+
+def find_soffice():
+    """找 LibreOffice 執行檔：先看 SOFFICE_PATH 參數，再看系統路徑，最後找 Windows／macOS 常見安裝位置。"""
+    import shutil
+    cands = [SOFFICE_PATH] if SOFFICE_PATH else []
+    cands += [shutil.which("soffice"), shutil.which("libreoffice"),
+              r"C:\Program Files\LibreOffice\program\soffice.exe",
+              r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+              "/Applications/LibreOffice.app/Contents/MacOS/soffice"]
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    raise SystemExit("找不到 LibreOffice（soffice）。請先安裝 LibreOffice，或在程式開頭的 SOFFICE_PATH 填入 soffice 的完整路徑。")
+
+
+def cm2tw(cm):
+    """公分轉 Word 內部單位 twips（1 cm = 567 twips）。"""
+    return int(round(cm * 1440 / 2.54))
+NUM_ID = 90
+ABS_ID = 90
+report = []          # (段落位置描述, 訊息)
+comments = []        # (paragraph obj, 訊息)
+
+# ---------------- 樣式 ----------------
+
+def _replace(style_el, tag, xml):
+    old = style_el.find(qn(tag))
+    if old is not None:
+        style_el.remove(old)
+    if xml:
+        new = parse_xml(xml)
+        # pPr 必須在 rPr 之前
+        if tag == "w:pPr" and style_el.find(qn("w:rPr")) is not None:
+            style_el.find(qn("w:rPr")).addprevious(new)
+        else:
+            style_el.append(new)
+
+
+def rpr(size=None, bold=None):
+    x = f'<w:rPr {nsdecls("w")}><w:rFonts w:ascii="{FONT_LATIN}" w:hAnsi="{FONT_LATIN}" w:eastAsia="{FONT_EA}" w:cs="{FONT_LATIN}"/>'
+    if bold:
+        x += "<w:b/><w:bCs/>"
+    elif bold is False:
+        x += '<w:b w:val="0"/><w:bCs w:val="0"/>'
+    x += '<w:color w:val="000000"/>'
+    if size:
+        x += f'<w:sz w:val="{int(size*2)}"/><w:szCs w:val="{int(size*2)}"/>'
+    return x + "</w:rPr>"
+
+
+def spacing(after_lines=AFTER_LINES):
+    al = int(after_lines * 100)
+    return f'<w:spacing w:before="0" w:beforeLines="0" w:after="{int(after_lines*240)}" w:afterLines="{al}" w:line="0" w:lineRule="atLeast"/>'
+
+
+def ind_heading(level):
+    # 只用公分（twips），不寫 leftChars/hangingChars；Word 的 left 是折行位置 = 左縮排 + 凸排
+    _, _, hang, left = LEVELS[level]
+    return f'<w:ind w:left="{cm2tw(left + hang)}" w:hanging="{cm2tw(hang)}"/>'
+
+
+def ind_body(level):
+    left = LEVELS[level][3]
+    return f'<w:ind w:left="{cm2tw(left)}" w:firstLine="{cm2tw(BODY_FIRST_LINE_CM)}"/>'
+
+
+def get_or_add_style(doc, name, style_id):
+    from docx.enum.style import WD_STYLE_TYPE
+    try:
+        return doc.styles[name]
+    except KeyError:
+        st = doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
+        return st
+
+
+def set_style(st, ppr_inner, rpr_xml, based_on="Normal", next_id=None):
+    el = st.element
+    for tag in ("w:basedOn", "w:next", "w:link"):
+        o = el.find(qn(tag))
+        if o is not None:
+            el.remove(o)
+    name_el = el.find(qn("w:name"))
+    if based_on:
+        name_el.addnext(parse_xml(f'<w:basedOn {nsdecls("w")} w:val="{based_on}"/>'))
+    if next_id:
+        el.find(qn("w:basedOn") if based_on else qn("w:name")).addnext(
+            parse_xml(f'<w:next {nsdecls("w")} w:val="{next_id}"/>'))
+    _replace(el, "w:rPr", rpr_xml)
+    _replace(el, "w:pPr", f'<w:pPr {nsdecls("w")}>{ppr_inner}</w:pPr>')
+    if el.find(qn("w:qFormat")) is None:
+        anchor = el.find(qn("w:rsid"))
+        if anchor is None:
+            anchor = el.find(qn("w:pPr"))
+        anchor.addprevious(parse_xml(f'<w:qFormat {nsdecls("w")}/>'))
+
+
+def setup_document():
+    doc = Document()
+    body = doc.element.body
+    for ch in list(body):
+        if ch.tag != qn("w:sectPr"):
+            body.remove(ch)
+    sec = doc.sections[0]
+    sec.page_width, sec.page_height = Cm(PAGE_W_CM), Cm(PAGE_H_CM)
+    for side in ("top_margin", "bottom_margin", "left_margin", "right_margin"):
+        setattr(sec, side, Cm(MARGIN_CM))
+    sec.header_distance = sec.footer_distance = Cm(HEADER_FOOTER_CM)
+    grid = sec._sectPr.find(qn("w:docGrid"))
+    grid.set(qn("w:type"), "lines")
+    grid.set(qn("w:linePitch"), "360")
+
+    zoom = doc.settings.element.find(qn("w:zoom"))
+    if zoom is not None and zoom.get(qn("w:percent")) is None:
+        zoom.set(qn("w:percent"), "100")
+    # 文件預設字型
+    rpd = doc.styles.element.find(qn("w:docDefaults")).find(qn("w:rPrDefault"))
+    _replace(rpd, "w:rPr", rpr(SIZE_BODY))
+
+    st = doc.styles
+    set_style(st["Normal"], f'<w:widowControl w:val="0"/>{spacing()}', rpr(SIZE_BODY), based_on=None)
+    set_style(st["Title"], f'{spacing()}<w:jc w:val="center"/>', rpr(SIZE_TITLE, bold=True))
+    for lv in LEVELS:
+        b = get_or_add_style(doc, f"內文{lv}", f"body{lv}")
+        set_style(b, ind_body(lv), rpr(SIZE_BODY))
+    for lv in LEVELS:
+        h = st[f"Heading {lv}"]
+        set_style(h, f'<w:numPr><w:ilvl w:val="{lv-1}"/><w:numId w:val="{NUM_ID}"/></w:numPr>'
+                     f'{spacing()}{ind_heading(lv)}<w:jc w:val="both"/><w:outlineLvl w:val="{lv-1}"/>',
+                  rpr(SIZE_BODY, bold=HEADING_BOLD[lv]), next_id=st[f"內文{lv}"].style_id)
+    d = get_or_add_style(doc, "制定日期", "docdate")
+    set_style(d, f'{spacing()}<w:jc w:val="{ {"left":"left","center":"center","right":"right"}[DATE_ALIGN] }"/>',
+              rpr(SIZE_SMALL))
+    th = get_or_add_style(doc, "表格標題", "tblhead")
+    set_style(th, f'{spacing(0)}<w:jc w:val="center"/>', rpr(SIZE_BODY, bold=True))
+    tb = get_or_add_style(doc, "表格內文", "tblbody")
+    set_style(tb, f'{spacing(0)}<w:jc w:val="left"/>', rpr(SIZE_BODY))
+    set_style(st["Footer"], f'<w:tabs><w:tab w:val="center" w:pos="4819"/></w:tabs>{spacing(0)}<w:jc w:val="center"/>',
+              rpr(SIZE_SMALL))
+
+    # 多層次自動編號（各級綁定標題樣式，下級在上級後重新起算）
+    lvls = ""
+    for lv, (fmt, txt, hang, left) in LEVELS.items():
+        lvls += (f'<w:lvl w:ilvl="{lv-1}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+                 f'<w:pStyle w:val="{st[f"Heading {lv}"].style_id}"/><w:suff w:val="{LEVEL_SUFFIX[lv]}"/>'
+                 f'<w:lvlText w:val="{txt}"/><w:lvlJc w:val="left"/><w:pPr>{ind_heading(lv)}</w:pPr>'
+                 f'<w:rPr><w:rFonts w:hint="eastAsia"/></w:rPr></w:lvl>')
+    numbering = doc.part.numbering_part.element
+    absn = parse_xml(f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{ABS_ID}">'
+                     f'<w:multiLevelType w:val="multilevel"/>{lvls}</w:abstractNum>')
+    first_num = numbering.find(qn("w:num"))
+    if first_num is not None:
+        first_num.addprevious(absn)
+    else:
+        numbering.append(absn)
+    numbering.append(parse_xml(f'<w:num {nsdecls("w")} w:numId="{NUM_ID}"><w:abstractNumId w:val="{ABS_ID}"/></w:num>'))
+    return doc
+
+# ---------------- 內容複製 ----------------
+
+KEEP_RPR = {"w:b", "w:bCs", "w:i", "w:iCs", "w:u", "w:strike", "w:dstrike", "w:vertAlign",
+            "w:highlight", "w:color", "w:caps", "w:smallCaps", "w:shd"}
+KEEP_RPR = {qn(t) for t in KEEP_RPR}
+CONTAINERS = {qn(t) for t in ("w:hyperlink", "w:ins", "w:smartTag", "w:sdt", "w:sdtContent",
+                              "w:fldSimple", "w:customXml")}
+
+
+def gather_runs(el, out, flags):
+    for ch in el:
+        if ch.tag == qn("w:r"):
+            out.append(ch)
+        elif ch.tag in CONTAINERS:
+            if ch.tag == qn("w:hyperlink"):
+                flags.add("超連結已轉為純文字")
+            gather_runs(ch, out, flags)
+
+
+def clean_run(r, drop_bold):
+    r = copy.deepcopy(r)
+    rp = r.find(qn("w:rPr"))
+    if rp is not None:
+        for c in list(rp):
+            if c.tag not in KEEP_RPR or (drop_bold and c.tag in (qn("w:b"), qn("w:bCs"))):
+                rp.remove(c)
+        c_auto = rp.find(qn("w:color"))
+        if c_auto is not None and c_auto.get(qn("w:val")) in ("auto", "000000"):
+            rp.remove(c_auto)
+    return r
+
+
+def fix_media(el, src_doc, dst_doc, flags):
+    """把圖片從來源搬到新文件；無法搬的移除並回報。"""
+    ok = True
+    for tag in ("w:footnoteReference", "w:endnoteReference", "w:commentReference",
+                "w:commentRangeStart", "w:commentRangeEnd"):
+        for n in el.findall(".//" + qn(tag)):
+            n.getparent().remove(n)
+            flags.add({"w:footnoteReference": "註腳已移除，需手動補回",
+                       "w:endnoteReference": "章節附註已移除，需手動補回"}.get(tag, "原有註解已移除"))
+    for blip in el.iter(qn("a:blip")):
+        rid = blip.get(qn("r:embed"))
+        try:
+            part = src_doc.part.related_parts[rid]
+            new_rid, _ = dst_doc.part.get_or_add_image(io.BytesIO(part.blob))
+            blip.set(qn("r:embed"), new_rid)
+        except Exception:
+            ok = False
+    for tag in ("w:pict", "w:object", "mc:AlternateContent"):
+        for n in el.findall(".//" + qn(tag)):
+            if tag == "mc:AlternateContent":
+                fb = n.find(qn("mc:Fallback"))
+                if fb is not None:
+                    n.remove(fb)
+                ch = n.find(qn("mc:Choice"))
+                if ch is not None and ch.findall(".//" + qn("a:blip")):
+                    continue
+            n.getparent().remove(n)
+            flags.add("文字方塊／舊式圖形／嵌入物件已移除，需手動補回")
+    for n in el.findall(".//" + qn("c:chart")):
+        flags.add("圖表無法搬移，需手動補回")
+        ok = False
+    if not ok:
+        for d in el.findall(".//" + qn("w:drawing")):
+            if d.findall(".//" + qn("c:chart")):
+                d.getparent().remove(d)
+    return el
+
+
+def strip_prefix(p_el, n):
+    """從段落開頭刪掉 n 個字元（手打編號），再去掉開頭空白與 tab。"""
+    for r in p_el.findall(qn("w:r")):
+        for t in list(r):
+            if n <= 0:
+                break
+            if t.tag == qn("w:t"):
+                s = t.text or ""
+                take = min(n, len(s))
+                t.text = s[take:]
+                n -= take
+            elif t.tag == qn("w:tab"):
+                r.remove(t); n -= 1
+    # 去掉開頭空白
+    for r in p_el.findall(qn("w:r")):
+        stop = False
+        for t in list(r):
+            if t.tag == qn("w:tab"):
+                r.remove(t); continue
+            if t.tag == qn("w:t"):
+                s = (t.text or "").lstrip(" 　")
+                t.text = s
+                if s:
+                    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                    stop = True; break
+            elif t.tag != qn("w:rPr"):
+                stop = True; break
+        if stop:
+            break
+
+
+PREFIX = {
+    1: re.compile(r"^\s*([壹貳參叁肆伍陸柒捌玖拾佰]+)\s*[、.．]\s*"),
+    2: re.compile(r"^\s*([一二三四五六七八九十百]+)\s*[、.．]\s*"),
+    3: re.compile(r"^\s*[（(]\s*([一二三四五六七八九十百]+)\s*[)）]\s*[、.．]?\s*"),
+    4: re.compile(r"^\s*(\d+)\s*[.．、](?!\d)\s*"),
+    5: re.compile(r"^\s*[（(]\s*(\d+)\s*[)）]\s*[、.．]?\s*"),
+}
+ANY_PREFIX = [PREFIX[k] for k in (1, 3, 2, 5, 4)]
+
+
+def cn2int(s):
+    m = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+         "壹": 1, "貳": 2, "參": 3, "叁": 3, "肆": 4, "伍": 5, "陸": 6, "柒": 7, "捌": 8, "玖": 9}
+    if s.isdigit():
+        return int(s)
+    total, cur = 0, 0
+    for ch in s:
+        if ch in m:
+            cur = m[ch]
+        elif ch in "十拾":
+            total += (cur or 1) * 10; cur = 0
+        elif ch in "百佰":
+            total += (cur or 1) * 100; cur = 0
+    return total + cur
+
+
+def int2label(level, n):
+    small = "零一二三四五六七八九"
+    big = "零壹貳參肆伍陸柒捌玖"
+    def cn(n, digits, ten):
+        if n < 10: return digits[n]
+        if n < 20: return ten + (digits[n % 10] if n % 10 else "")
+        return digits[n // 10] + ten + (digits[n % 10] if n % 10 else "")
+    return {1: cn(n, big, "拾") + "、", 2: cn(n, small, "十") + "、", 3: f"({cn(n, small, '十')})",
+            4: f"{n}.", 5: f"({n})"}[level]
+
+
+def norm_fmt(fmt, txt):
+    """編號格式正規化：忽略全半形括號、層級數字，只比字形種類與樣式。"""
+    txt = re.sub(r"%\d", "%", txt).replace("（", "(").replace("）", ")").replace("．", ".")
+    return (fmt, txt)
+
+
+def src_num_format(src_doc, p_el):
+    """取得來源段落 Word 自動編號的格式；沒有自動編號或無法解析時回傳 None。"""
+    numPr = p_el.find(qn("w:pPr") + "/" + qn("w:numPr"))
+    if numPr is None:
+        return None
+    try:
+        ilvl = numPr.find(qn("w:ilvl"))
+        ilvl = ilvl.get(qn("w:val")) if ilvl is not None else "0"
+        numId = numPr.find(qn("w:numId")).get(qn("w:val"))
+        nb = src_doc.part.numbering_part.element
+        num = nb.find(f'{qn("w:num")}[@{qn("w:numId")}="{numId}"]')
+        absId = num.find(qn("w:abstractNumId")).get(qn("w:val"))
+        absn = nb.find(f'{qn("w:abstractNum")}[@{qn("w:abstractNumId")}="{absId}"]')
+        lvl = absn.find(f'{qn("w:lvl")}[@{qn("w:ilvl")}="{ilvl}"]')
+        return norm_fmt(lvl.find(qn("w:numFmt")).get(qn("w:val")), lvl.find(qn("w:lvlText")).get(qn("w:val")))
+    except Exception:
+        return ("unknown", "")
+
+
+def para_text(el):
+    return "".join((n.text or "") if n.tag == qn("w:t") else "\t" for n in el.iter()
+                   if n.tag in (qn("w:t"), qn("w:tab")))
+
+
+def add_para(doc, style, src_el, src_doc, drop_bold, flags, text=None):
+    p = doc.add_paragraph(style=style)
+    if text is not None:
+        p.add_run(text)
+        return p
+    runs = []
+    gather_runs(src_el, runs, flags)
+    for r in runs:
+        p._p.append(clean_run(r, drop_bold))
+    fix_media(p._p, src_doc, doc, flags)
+    return p
+
+# ---------------- 表格 ----------------
+
+def format_table(tbl, header_rows, doc, src_doc, flags):
+    tbl = copy.deepcopy(tbl)
+    if tbl.findall(".//" + qn("w:tbl")):
+        flags.add("表格內有巢狀表格，格式需人工確認")
+    total = int(TABLE_WIDTH_CM / 2.54 * 1440)
+    tblPr = tbl.find(qn("w:tblPr"))
+    for tag in ("w:tblStyle", "w:tblW", "w:tblInd", "w:jc", "w:tblLayout", "w:tblLook"):
+        o = tblPr.find(qn(tag))
+        if o is not None:
+            tblPr.remove(o)
+    tblPr.insert(0, parse_xml(f'<w:tblStyle {nsdecls("w")} w:val="TableGrid"/>'))
+    tblPr.insert(1, parse_xml(f'<w:tblW {nsdecls("w")} w:w="{total}" w:type="dxa"/>'))
+    lay = parse_xml(f'<w:tblLayout {nsdecls("w")} w:type="fixed"/>')
+    after = tblPr.find(qn("w:tblCellMar"))
+    if after is None:
+        after = tblPr.find(qn("w:tblCaption")) or tblPr.find(qn("w:tblDescription"))
+    after.addprevious(lay) if after is not None else tblPr.append(lay)
+    grid = tbl.find(qn("w:tblGrid"))
+    cols = grid.findall(qn("w:gridCol")) if grid is not None else []
+    old = [int(c.get(qn("w:w")) or 0) for c in cols]
+    s = sum(old) or 1
+    scale = total / s
+    new = [int(w * scale) for w in old] if sum(old) else [total // max(len(cols), 1)] * len(cols)
+    for c, w in zip(cols, new):
+        c.set(qn("w:w"), str(w))
+    for ri, tr in enumerate(tbl.findall(qn("w:tr"))):
+        is_head = ri < header_rows
+        trPr = tr.find(qn("w:trPr"))
+        if trPr is None:
+            trPr = parse_xml(f'<w:trPr {nsdecls("w")}/>')
+            tblPrEx = tr.find(qn("w:tblPrEx"))
+            (tblPrEx.addnext if tblPrEx is not None else lambda e: tr.insert(0, e))(trPr)
+        for tag in ("w:trHeight", "w:tblHeader"):
+            for o in trPr.findall(qn(tag)):
+                trPr.remove(o)
+        if is_head:
+            trPr.append(parse_xml(f'<w:tblHeader {nsdecls("w")}/>'))
+        gi = 0
+        for tc in tr.findall(qn("w:tc")):
+            tcPr = tc.find(qn("w:tcPr"))
+            if tcPr is None:
+                tcPr = parse_xml(f'<w:tcPr {nsdecls("w")}/>'); tc.insert(0, tcPr)
+            span = tcPr.find(qn("w:gridSpan"))
+            span = int(span.get(qn("w:val"))) if span is not None else 1
+            for tag in ("w:tcW", "w:shd", "w:vAlign"):
+                o = tcPr.find(qn(tag))
+                if o is not None:
+                    tcPr.remove(o)
+            tcPr.insert(0, parse_xml(f'<w:tcW {nsdecls("w")} w:w="{sum(new[gi:gi+span])}" w:type="dxa"/>'))
+            gi += span
+            if is_head:
+                tcPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{TABLE_HEADER_FILL}"/>'))
+            tcPr.append(parse_xml(f'<w:vAlign {nsdecls("w")} w:val="center"/>'))
+            for p in tc.findall(qn("w:p")):
+                pPr = p.find(qn("w:pPr"))
+                if pPr is not None:
+                    p.remove(pPr)
+                p.insert(0, parse_xml(f'<w:pPr {nsdecls("w")}><w:pStyle w:val="{"tblhead" if is_head else "tblbody"}"/></w:pPr>'))
+                for r in p.findall(qn("w:r")):
+                    p.replace(r, clean_run(r, drop_bold=is_head))
+                for h in p.findall(qn("w:hyperlink")):
+                    for r in h.findall(qn("w:r")):
+                        h.addprevious(clean_run(r, drop_bold=is_head))
+                    p.remove(h)
+                    flags.add("超連結已轉為純文字")
+    fix_media(tbl, src_doc, doc, flags)
+    # 修正 python-docx 新增樣式的 styleId（tblhead/tblbody）
+    return tbl
+
+# ---------------- 檢查 ----------------
+
+DATE_RE = re.compile(r"(\d{2,4})\s*[/.\-年]\s*(\d{1,2})\s*[/.\-月]\s*(\d{1,2})")
+
+
+def check_date(text):
+    msgs = []
+    m = DATE_RE.search(text)
+    if not m:
+        return ["找不到日期，或日期格式無法辨識（應為西元日期）"]
+    y, mo, d = m.groups()
+    if int(y) < 1911:
+        msgs.append(f"日期「{m.group(0)}」看起來是民國年，規範要求西元日期")
+    if (len(mo) == 2 and mo.startswith("0")) or (len(d) == 2 and d.startswith("0")):
+        msgs.append(f"日期「{m.group(0)}」月或日補了 0，規範要求中間不補 0")
+    return msgs
+
+
+def loc_label(i, texts):
+    t = (texts.get(i) or "").strip().replace("\t", " ")
+    return f"第 {i+1} 段「{t[:15]}{'…' if len(t) > 15 else ''}」"
+
+
+def run_checks(doc_type, ordered, flags_by_i):
+    roles = [r for _, r, _ in ordered]
+    texts = {i: t for i, _, t in ordered}
+    def note(i, msg):
+        report.append((loc_label(i, texts) if i is not None else "全文", msg)); comments.append((i, msg))
+    groups = [(i, t) for i, r, t in ordered if r == "group"]
+    titles = [(i, t) for i, r, t in ordered if r == "title"]
+    dates = [(i, t) for i, r, t in ordered if r == "date"]
+    first_i = ordered[0][0] if ordered else None
+    if not groups:
+        note(first_i, "缺少集團名稱（應在第一行）")
+    elif ordered[0][1] != "group":
+        note(groups[0][0], "集團名稱不在第一行")
+    if not titles:
+        note(first_i, "缺少表單／規範名稱（應在第二行）")
+    if doc_type == "規範類":
+        for i, t in groups:
+            if GROUP_NAME_REGULATION and t.strip() != GROUP_NAME_REGULATION:
+                note(i, f"規範類的集團名稱應為「{GROUP_NAME_REGULATION}」，目前為「{t.strip()}」")
+        for i, t in titles:
+            main, sub = re.split(r"[－\-—–]", t, maxsplit=1) if re.search(r"[－\-—–]", t) else (t, None)
+            if not main.strip().endswith("規範"):
+                note(i, "規範類標題應為「名詞＋動詞＋規範」")
+            if sub is not None and "－" not in t:
+                note(i, "子標題前的連接號應使用全形「－」")
+        if dates and titles:
+            pos = [x[0] for x in ordered]
+            if pos.index(dates[0][0]) != pos.index(titles[-1][0]) + 1:
+                note(dates[0][0], "規範類的制定日期應放在表單名稱的下一列")
+    elif doc_type == "一般書表":
+        for i, t in titles:
+            main = re.split(r"[－\-—–]", t, maxsplit=1)[0].strip()
+            if not (main.endswith("表") or main.endswith("單")):
+                note(i, "一般書表標題應以「表」（彙整結果、上呈主管）或「單」（填報資料、紀錄過程）結尾")
+            if re.search(r"[\-—–]", t) and "－" not in t:
+                note(i, "子標題前的連接號應使用全形「－」")
+        if dates and ordered[-1][0] != dates[-1][0]:
+            note(dates[-1][0], "一般書表的制定日期應放在表單最下方")
+    if not dates:
+        note(first_i, "缺少制定／修訂日期")
+    for i, t in dates:
+        for m in check_date(t):
+            note(i, m)
+    # 層級跳級
+    last = 0
+    for i, r, t in ordered:
+        if r.startswith("h"):
+            lv = int(r[1])
+            if lv > last + 1:
+                note(i, f"層級跳級：前一個標題是{last}級，這裡直接到{lv}級")
+            last = lv
+        if r == "flag":
+            note(i, "超過五級或無法判斷層級，請人工處理（暫以五級內文排版）")
+    for i, fl in flags_by_i.items():
+        for f in sorted(fl):
+            note(i, f)
+
+# ---------------- 頁碼與附件分節 ----------------
+
+def add_field(p, code):
+    r = p.add_run()
+    r._r.append(parse_xml(f'<w:fldChar {nsdecls("w")} w:fldCharType="begin"/>'))
+    r2 = p.add_run()
+    r2._r.append(parse_xml(f'<w:instrText {nsdecls("w")} xml:space="preserve"> {code} </w:instrText>'))
+    r3 = p.add_run()
+    r3._r.append(parse_xml(f'<w:fldChar {nsdecls("w")} w:fldCharType="separate"/>'))
+    p.add_run("1")
+    r4 = p.add_run()
+    r4._r.append(parse_xml(f'<w:fldChar {nsdecls("w")} w:fldCharType="end"/>'))
+
+
+def make_sections(doc, start_elements):
+    """在每個附件開頭前插入分節符號。"""
+    base = doc.sections[0]._sectPr
+    for el in start_elements:
+        prev = el.getprevious()
+        if prev is None or prev.tag != qn("w:p"):
+            prev = parse_xml(f'<w:p {nsdecls("w")}/>')
+            el.addprevious(prev)
+        pPr = prev.find(qn("w:pPr"))
+        if pPr is None:
+            pPr = parse_xml(f'<w:pPr {nsdecls("w")}/>'); prev.insert(0, pPr)
+        sp = copy.deepcopy(base)
+        for o in sp.findall(qn("w:type")):
+            sp.remove(o)
+        sp.insert(0, parse_xml(f'<w:type {nsdecls("w")} w:val="nextPage"/>'))
+        pPr.append(sp)
+
+
+def set_footers(doc, attachments, main_has_numbers):
+    secs = doc.sections
+    for si, sec in enumerate(secs):
+        sec.footer.is_linked_to_previous = False
+        ft = sec.footer
+        for p in ft.paragraphs[1:]:
+            p._p.getparent().remove(p._p)
+        p = ft.paragraphs[0]
+        for r in list(p.runs):
+            r._r.getparent().remove(r._r)
+        p.style = doc.styles["Footer"]
+        if si == 0:
+            if main_has_numbers:
+                p.add_run("第")
+                add_field(p, "PAGE")
+                p.add_run("頁，共")
+                add_field(p, "SECTIONPAGES" if attachments else "NUMPAGES")
+                p.add_run("頁")
+        else:
+            no = attachments[si - 1]["no"]
+            p.add_run(f"附件{no}-")
+            add_field(p, "PAGE")
+            sp = sec._sectPr
+            for o in sp.findall(qn("w:pgNumType")):
+                sp.remove(o)
+            sp.append(parse_xml(f'<w:pgNumType {nsdecls("w")} w:start="1"/>'))
+            # pgNumType 需在 cols 之前
+            cols = sp.find(qn("w:cols"))
+            if cols is not None:
+                cols.addprevious(sp.findall(qn("w:pgNumType"))[-1])
+
+
+def count_main_pages(path):
+    out = tempfile.mkdtemp()
+    subprocess.run([find_soffice(), "--headless", "--convert-to", "pdf", "--outdir", out, path],
+                   check=True, capture_output=True, timeout=180)
+    pdf = os.path.join(out, os.path.splitext(os.path.basename(path))[0] + ".pdf")
+    from pypdf import PdfReader
+    pages = PdfReader(pdf).pages
+    main = sum(1 for pg in pages if not re.search(r"附件\d+-\d+", pg.extract_text() or ""))
+    return main, len(pages), pdf
+
+# ---------------- 主流程 ----------------
+
+def main(extract_json, labels_json, out_path):
+    ex = json.load(open(extract_json, encoding="utf-8"))
+    lb = json.load(open(labels_json, encoding="utf-8"))
+    role_of = {int(x["i"]): x["role"] for x in lb.get("paragraphs", [])}
+    head_rows = {int(x["t"]): int(x.get("header_rows", 1)) for x in lb.get("tables", [])}
+    attachments = sorted(lb.get("attachments", []), key=lambda a: a["start_i"])
+    att_starts = {int(a["start_i"]): a for a in attachments}
+    doc_type = lb.get("doc_type")
+
+    doc = setup_document()
+    # 讓自訂樣式 id 與程式內引用一致
+    for name, sid in [("表格標題", "tblhead"), ("表格內文", "tblbody"), ("制定日期", "docdate")] + \
+                     [(f"內文{lv}", f"body{lv}") for lv in LEVELS]:
+        doc.styles[name].element.set(qn("w:styleId"), sid)
+    for lv in LEVELS:
+        nxt = doc.styles[f"Heading {lv}"].element.find(qn("w:next"))
+        nxt.set(qn("w:val"), f"body{lv}")
+
+    if ex.get("source_docx"):
+        src = Document(ex["source_docx"])
+        src_elems = [e for e in src.element.body.iterchildren() if e.tag in (qn("w:p"), qn("w:tbl"))]
+    else:
+        src = None
+        src_elems = [("text", b["text"]) for b in ex["blocks"]]
+
+    counters = [0] * 6
+    cur_level = 1
+    ordered, flags_by_i, para_obj, start_elements = [], {}, {}, []
+    pi = ti = 0
+    for el in src_elems:
+        is_text = isinstance(el, tuple)
+        if is_text or el.tag == qn("w:p"):
+            i = pi; pi += 1
+            text = el[1] if is_text else para_text(el)
+            has_content = bool(text.strip()) or (not is_text and (el.findall(".//" + qn("w:drawing")) or el.findall(".//" + qn("w:br"))))
+            role = role_of.get(i, "body")
+            if role == "skip" or (DROP_EMPTY and not has_content and role == "body"):
+                continue
+            flags = set()
+            if role.startswith("h") and role[1:].isdigit():
+                lv = int(role[1:])
+                if lv > 5:
+                    role = "flag"
+            if role.startswith("h"):
+                lv = int(role[1])
+                cur_level = lv
+                counters[lv] += 1
+                for k in range(lv + 1, 6):
+                    counters[k] = 0
+                stripped = text
+                m = None
+                for pat in ([PREFIX[lv]] + ANY_PREFIX):
+                    m = pat.match(text)
+                    if m:
+                        break
+                p = add_para(doc, f"Heading {lv}", None if is_text else el, src, True, flags,
+                             text=(text[m.end():] if m else text) if is_text else None)
+                if m and not is_text:
+                    strip_prefix(p._p, m.end())
+                if not is_text:
+                    src_fmt = src_num_format(src, el)
+                    if src_fmt is not None and src_fmt != norm_fmt(LEVELS[lv][0], LEVELS[lv][1]):
+                        flags.add(f"原 Word 自動編號字形與{lv}級規範不同，已改為「{int2label(lv, counters[lv])}」，請確認")
+                new_label = int2label(lv, counters[lv])
+                if m and m.re is PREFIX[lv]:
+                    if cn2int(m.group(1)) != counters[lv]:
+                        flags.add(f"編號改變：原「{m.group(0).strip()}」→ 新「{new_label}」，請確認文中引用")
+                elif m:
+                    flags.add(f"原編號「{m.group(0).strip()}」與判定的{lv}級格式不同，已改為「{new_label}」")
+            elif role in ("group", "title", "att_title"):
+                p = add_para(doc, "Title", None if is_text else el, src, True, flags,
+                             text=text.strip() if is_text else None)
+            elif role == "date":
+                p = add_para(doc, "制定日期", None if is_text else el, src, False, flags,
+                             text=text.strip() if is_text else None)
+            else:
+                lvl = 5 if role == "flag" else cur_level
+                p = add_para(doc, f"內文{lvl}", None if is_text else el, src, False, flags,
+                             text=text.strip() if is_text else None)
+            if i in att_starts:
+                start_elements.append(p._p)
+                cur_level = 1
+                counters = [0] * 6
+            ordered.append((i, role, text))
+            para_obj[i] = p
+            if flags:
+                flags_by_i[i] = flags
+        else:
+            t = ti; ti += 1
+            flags = set()
+            new_tbl = format_table(el, head_rows.get(t, 1), doc, src, flags)
+            doc.element.body.find(qn("w:sectPr")).addprevious(new_tbl)
+            if flags:
+                report.append((f"表格{t}", "；".join(sorted(flags))))
+
+    run_checks(doc_type, ordered, flags_by_i)
+    if attachments:
+        make_sections(doc, start_elements)
+
+    # 註解
+    for i, msg in comments:
+        p = para_obj.get(i)
+        if p is None:
+            continue
+        runs = p.runs or [p.add_run("")]
+        doc.add_comment(runs, text=msg, author=COMMENT_AUTHOR, initials="檢")
+
+    set_footers(doc, attachments, True)
+    doc.save(out_path)
+    main_pages, total, pdf = count_main_pages(out_path)
+    if main_pages <= 1:
+        # 單頁文件不編頁碼
+        doc2 = Document(out_path)
+        set_footers(doc2, attachments, False)
+        doc2.save(out_path)
+        _, total, pdf = count_main_pages(out_path)
+        page_note = "本文 1 頁：依規範不編頁碼"
+    else:
+        page_note = f"本文 {main_pages} 頁：頁尾置中「第X頁，共Y頁」"
+
+    # 報告
+    rp = os.path.splitext(out_path)[0] + "_檢查報告.md"
+    with open(rp, "w", encoding="utf-8") as f:
+        f.write(f"# 排版檢查報告\n\n- 文件類型：{doc_type or '未指定（未檢查用語規則）'}\n")
+        f.write(f"- 頁數（LibreOffice 估算，Word 可能差 1 頁）：共 {total} 頁；{page_note}\n")
+        if attachments:
+            f.write("- 本文頁尾總頁數用 Word 的 SECTIONPAGES 欄位；LibreOffice 預覽會顯示錯誤的總頁數，以 Word 開啟為準\n")
+        if attachments:
+            f.write(f"- 附件：{', '.join('附件'+str(a['no']) for a in attachments)}，各自獨立編碼「附件Z-X」\n")
+        if ex.get("has_landscape_section"):
+            f.write("- 來源有橫向頁面，已統一改為直向，請確認\n")
+        f.write("\n## 需確認的項目（已同步標成 Word 註解）\n\n")
+        if not report:
+            f.write("- 無\n")
+        for loc, msg in report:
+            f.write(f"- {loc}：{msg}\n")
+    print(json.dumps({"docx": out_path, "report": rp, "pdf_preview": pdf, "pages": total,
+                      "issues": len(report)}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:4])
