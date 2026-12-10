@@ -698,10 +698,94 @@ def count_main_pages(path):
     subprocess.run([find_soffice(), "--headless", "--convert-to", "pdf", "--outdir", out, path],
                    check=True, capture_output=True, timeout=180)
     pdf = os.path.join(out, os.path.splitext(os.path.basename(path))[0] + ".pdf")
-    from pypdf import PdfReader
+    try:
+        from pypdf import PdfReader
+    except ImportError:            # 部分沙箱只有舊版 PyPDF2
+        from PyPDF2 import PdfReader
     pages = PdfReader(pdf).pages
     main = sum(1 for pg in pages if not re.search(r"附件\s*\d+\s*-\s*\d+", pg.extract_text() or ""))
     return main, len(pages), pdf
+
+def soffice_available():
+    try:
+        find_soffice()
+        return True
+    except SystemExit:
+        return False
+
+
+def _wchars(text):
+    """估算文字寬度（字元）：全形 1、半形 0.5。"""
+    return sum(0.5 if ord(c) < 128 else 1 for c in text)
+
+
+def estimate_main_pages(path, kinds, chapter_newpage):
+    """沒有 LibreOffice 時估算本文頁數：每行以文件格線 18 點計，段距 1 行以 12 點計，依各樣式的縮排、行距、段距與表格列數加總。
+    用 4 份測試文件與 LibreOffice 實際頁數校準（6／3／3／1 頁皆一致），只用於決定是否編頁碼與分章是否換頁。"""
+    import math
+    d = Document(path)
+    line_pt = 18
+    page_pt = (PAGE_H_CM - 2 * MARGIN_CM) / 2.54 * 72
+    text_cm = PAGE_W_CM - 2 * MARGIN_CM
+    sid_info = {"doctitle": ("title", 0), "docdate": ("title", 0), "chapter": ("chapter", 0)}
+    for lv, (_, _, hang, left) in LEVELS.items():
+        sid_info[f"lvl{lv}"] = ("heading", left + hang)
+        sid_info[f"body{lv}"] = ("body", left)
+    sec_kinds = iter(kinds[1:])
+    pages, used = 1, 0.0
+    for el in d.element.body.iterchildren():
+        if el.tag == qn("w:p"):
+            ps = el.find(qn("w:pPr") + "/" + qn("w:pStyle"))
+            sid = ps.get(qn("w:val")) if ps is not None else "Normal"
+            if sid == "secbreak":
+                k = next(sec_kinds, "att")
+                if k == "att":
+                    break
+                if chapter_newpage:
+                    pages, used = pages + 1, 0.0
+                continue
+            kind, indent = sid_info.get(sid, ("body", 0))
+            rule, val, bl, al = SPACING[kind]
+            lh = line_pt * (val if rule == "auto" else 1)
+            cpl = max((text_cm - indent) / 0.42, 1)
+            lines = max(1, math.ceil(_wchars(para_text(el)) / cpl))
+            h = lines * lh + (bl + al) * 12   # 段距的「行」以 12 點計（與 LibreOffice 實測校準）
+        elif el.tag == qn("w:tbl"):
+            h = 0
+            for tr in el.findall(qn("w:tr")):
+                tcs = tr.findall(qn("w:tc")) or [None]
+                cpl = max(text_cm / len(tcs) / 0.42 - 1, 1)
+                n = max([math.ceil(_wchars(para_text(tc)) / cpl) if tc is not None else 1 for tc in tcs] + [1])
+                h += n * line_pt + 4
+        else:
+            continue
+        used += h
+        while used > page_pt:
+            pages += 1
+            used -= page_pt
+    return pages
+
+
+DEGRADED = []   # 改用估算頁數的原因（空清單 = 用 LibreOffice 實際算頁）
+
+
+def get_pages(path, kinds, chapter_newpage):
+    """回傳 (本文頁數, 全部頁數, PDF 預覽路徑)。
+    沒有 LibreOffice、沒有 pypdf／PyPDF2、或轉檔失敗時，改用估算頁數且不中斷，PDF 為 None。"""
+    reason = None
+    if not soffice_available():
+        reason = "這個環境沒有 LibreOffice"
+    else:
+        try:
+            return count_main_pages(path)
+        except ImportError:
+            reason = "這個環境沒有 pypdf 或 PyPDF2，無法讀取 PDF 頁數"
+        except Exception as e:
+            reason = f"LibreOffice 轉檔失敗（{type(e).__name__}）"
+    if reason not in DEGRADED:
+        DEGRADED.append(reason)
+    n = estimate_main_pages(path, kinds, chapter_newpage)
+    return n, None, None
 
 # ---------------- 主流程 ----------------
 
@@ -839,21 +923,21 @@ def main(extract_json, labels_json, out_path):
 
     set_footers(doc, kinds, infos, True)
     doc.save(out_path)
-    main_pages, total, pdf = count_main_pages(out_path)   # 先以「接續本頁」估算
+    main_pages, total, pdf = get_pages(out_path, kinds, False)   # 先以「接續本頁」估算
     n_ch = kinds.count("chapter")
     if main_pages <= 1:
         # 單頁文件不編頁碼；章節分節維持接續本頁，不刻意換頁
         doc2 = Document(out_path)
         set_footers(doc2, kinds, infos, False)
         doc2.save(out_path)
-        _, total, pdf = count_main_pages(out_path)
+        _, total, pdf = get_pages(out_path, kinds, False)
         page_note = "本文 1 頁：依規範不編頁碼" + ("；章節分節為接續本頁，不換頁" if n_ch else "")
     else:
         if n_ch:
             doc2 = Document(out_path)
             set_chapter_break(doc2, kinds, "nextPage")
             doc2.save(out_path)
-            main_pages, total, pdf = count_main_pages(out_path)
+            main_pages, total, pdf = get_pages(out_path, kinds, True)
         page_note = f"本文 {main_pages} 頁：頁尾置中「第X頁，共Y頁」" + (
             f"；第二章起 {n_ch} 處分節（下一頁），頁碼延續" if n_ch else "")
 
@@ -861,7 +945,11 @@ def main(extract_json, labels_json, out_path):
     rp = os.path.splitext(out_path)[0] + "_檢查報告.md"
     with open(rp, "w", encoding="utf-8") as f:
         f.write(f"# 排版檢查報告\n\n- 文件類型：{doc_type or '未指定（未檢查用語規則）'}\n")
-        f.write(f"- 頁數（LibreOffice 估算，Word 可能差 1 頁）：共 {total} 頁；{page_note}\n")
+        if not DEGRADED:
+            f.write(f"- 頁數（LibreOffice 估算，Word 可能差 1 頁）：共 {total} 頁；{page_note}\n")
+        else:
+            f.write(f"- 頁數（{'；'.join(DEGRADED)}，改由程式粗估，可能差 1～2 頁）：{page_note}；未產生 PDF 預覽，"
+                    "頁碼、分章換頁請用 Word 開啟確認\n")
         if attachments:
             f.write("- 本文頁尾總頁數＝本文最後一頁的頁碼（PAGEREF 書籤欄位），以 Word 開啟並更新欄位為準\n")
         if attachments:
@@ -874,6 +962,7 @@ def main(extract_json, labels_json, out_path):
         for loc, msg in report:
             f.write(f"- {loc}：{msg}\n")
     print(json.dumps({"docx": out_path, "report": rp, "pdf_preview": pdf, "pages": total,
+                      "main_pages": main_pages, "degraded": "；".join(DEGRADED) or None,
                       "issues": len(report)}, ensure_ascii=False))
 
 

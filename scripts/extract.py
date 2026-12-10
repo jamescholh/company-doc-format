@@ -59,7 +59,11 @@ def to_docx(path):
         return path
     if ext == ".doc":
         out = tempfile.mkdtemp()
-        subprocess.run([find_soffice(), "--headless", "--convert-to", "docx", "--outdir", out, path],
+        try:
+            soffice = find_soffice()
+        except SystemExit:
+            raise SystemExit("這個環境沒有 LibreOffice，無法轉換 .doc。請先用 Word 開啟後「另存新檔」為 .docx，再交給 AI。")
+        subprocess.run([soffice, "--headless", "--convert-to", "docx", "--outdir", out, path],
                        check=True, capture_output=True, timeout=180)
         base = os.path.splitext(os.path.basename(path))[0] + ".docx"
         return os.path.join(out, base)

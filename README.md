@@ -31,6 +31,7 @@
 | Claude Code | 放到專案的 `.claude/skills/company-doc-format/`，或所有專案共用的 `~/.claude/skills/company-doc-format/` |
 | Codex | 放到專案的 `.agents/skills/company-doc-format/` |
 | Antigravity | 放到專案的 `.agents/skills/company-doc-format/`，或所有專案共用的 `~/.gemini/config/skills/company-doc-format/` |
+| Gemini 網頁版（gemini.google.com） | 在 Skills 頁面上傳 `company-doc-format` 資料夾或 .zip（`SKILL.md` 要在最上層，總大小 100 MB 以內）。這個環境沒有 LibreOffice、不能安裝套件：.doc 要先另存成 .docx，頁數改用估算，沒有 PDF 預覽 |
 
 放好後重新開啟工具，或開一個新對話。
 
@@ -107,6 +108,7 @@ AI 會先列一張表，告訴你每一段被判成哪一級。最前面會標�
 - 表格裡再包表格時，只做基本處理，請人工確認
 - 編號比凸排寬時（例如 10.、(10)），折行對齊可能有些微落差
 - 不支援 PDF、Google 文件、簡報、試算表
+- 在 Gemini 網頁版等受限環境：.doc 需先另存 .docx；頁數是程式粗估（可能差 1～2 頁），請在 Word 確認頁碼與分章換頁；若環境連 python-docx 都沒有，AI 只會列出段落判定與不符規範之處，不會產生排好的檔案
 
 ## 規範內容
 
