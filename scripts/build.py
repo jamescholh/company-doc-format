@@ -38,15 +38,30 @@ SOFFICE_PATH = ""          # LibreOffice 的 soffice 完整路徑；留空則自
 # 數值由規範字元數以 12 號字換算（1 字元 = 0.42 cm）
 LEVELS = {
     1: ("ideographLegalTraditional", "%1、", 1.06, 0),
-    2: ("taiwaneseCountingThousand", "%2、", 0.85, 0.42),
-    3: ("taiwaneseCountingThousand", "(%3)", 0.85, 0.85),
-    4: ("decimal", "%4.", 0.42, 1.27),
-    5: ("decimal", "(%5)", 0.42, 1.69),
+    2: ("taiwaneseCountingThousand", "%2、", 0.85, 0),
+    3: ("taiwaneseCountingThousand", "(%3)", 0.85, 0.42),
+    4: ("decimal", "%4.", 0.42, 0.85),
+    5: ("decimal", "(%5)", 0.64, 1.27),
 }
 # 編號後接 tab 或直接接文字（編號寬度≥凸排時用 nothing，避免 tab 跳到下一個定位點造成大空白；編號比凸排窄時用 tab 對齊）
-LEVEL_SUFFIX = {1: "tab", 2: "nothing", 3: "nothing", 4: "tab", 5: "nothing"}
+LEVEL_SUFFIX = {1: "tab", 2: "nothing", 3: "tab", 4: "tab", 5: "tab"}
 BODY_FIRST_LINE_CM = 0.85   # 各級內文首行縮排
 HEADING_BOLD = {1: True, 2: False, 3: False, 4: False, 5: False}
+# ---- 第二版新增 ----
+# 章：編號「第一章」後接全形空白；樣式名稱 章標題、一級標題～五級標題、一級內文～五級內文
+CHAPTER_FMT, CHAPTER_TEXT = "taiwaneseCountingThousand", "第%1章　"
+SIZE_CHAPTER, CHAPTER_BOLD = 12, True
+# 第二章起每章前插入分節符號（頁碼延續、頁尾沿用前一節，不另編）；全文只有 1 頁時改用「接續本頁」不換頁
+CHAPTER_SECTION_BREAK = True
+BODY_END_BOOKMARK = "_BodyEnd"   # 有附件時，本文「共Y頁」= 此書籤所在頁碼
+# 行距（第二版第 5 節）：(行距規則, 行距值, 段前行數, 段後行數)；規則 atLeast=最小行高(值為點)、auto=倍數
+SPACING = {
+    "title":   ("atLeast", 0,   0,   0),    # 公司/表單名稱、制定日期
+    "chapter": ("auto",    1.5, 0,   0),    # 章標題
+    "heading": ("auto",    1.0, 0.5, 0.5),  # 一～五級標題
+    "body":    ("auto",    1.0, 0,   0.5),  # 各級內文
+    "table":   ("auto",    1.0, 0,   0),    # 表格標題、表格內文：單行間距
+}
 # ========================================================================
 
 import copy, io, json, os, re, subprocess, sys, tempfile
@@ -112,6 +127,25 @@ def rpr(size=None, bold=None):
     return x + "</w:rPr>"
 
 
+def sp2(kind):
+    rule, val, bl, al = SPACING[kind]
+    line = int(val * 20) if rule == "atLeast" else int(val * 240)
+    return (f'<w:spacing w:before="{int(bl*240)}" w:beforeLines="{int(bl*100)}" '
+            f'w:after="{int(al*240)}" w:afterLines="{int(al*100)}" w:line="{line}" w:lineRule="{rule}"/>')
+
+
+LV_CN = {1: "一", 2: "二", 3: "三", 4: "四", 5: "五"}
+NAME_TITLE, NAME_CHAPTER = "公司/表單名稱", "章標題"
+
+
+def HS(lv):
+    return f"{LV_CN[lv]}級標題"
+
+
+def BS(lv):
+    return f"{LV_CN[lv]}級內文"
+
+
 def spacing(after_lines=AFTER_LINES):
     al = int(after_lines * 100)
     return f'<w:spacing w:before="0" w:beforeLines="0" w:after="{int(after_lines*240)}" w:afterLines="{al}" w:line="0" w:lineRule="atLeast"/>'
@@ -134,6 +168,7 @@ def get_or_add_style(doc, name, style_id):
         return doc.styles[name]
     except KeyError:
         st = doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
+        st.element.set(qn("w:styleId"), style_id)
         return st
 
 
@@ -181,31 +216,51 @@ def setup_document():
     _replace(rpd, "w:rPr", rpr(SIZE_BODY))
 
     st = doc.styles
-    set_style(st["Normal"], f'<w:widowControl w:val="0"/>{spacing()}', rpr(SIZE_BODY), based_on=None)
-    set_style(st["Title"], f'{spacing()}<w:jc w:val="center"/>', rpr(SIZE_TITLE, bold=True))
+    set_style(st["Normal"], f'<w:widowControl w:val="0"/>{sp2("body")}', rpr(SIZE_BODY), based_on=None)
+    set_style(get_or_add_style(doc, NAME_TITLE, "doctitle"), f'{sp2("title")}<w:jc w:val="center"/>', rpr(SIZE_TITLE, bold=True))
     for lv in LEVELS:
-        b = get_or_add_style(doc, f"內文{lv}", f"body{lv}")
-        set_style(b, ind_body(lv), rpr(SIZE_BODY))
+        b = get_or_add_style(doc, BS(lv), f"body{lv}")
+        set_style(b, sp2("body") + ind_body(lv), rpr(SIZE_BODY))
     for lv in LEVELS:
-        h = st[f"Heading {lv}"]
-        set_style(h, f'<w:numPr><w:ilvl w:val="{lv-1}"/><w:numId w:val="{NUM_ID}"/></w:numPr>'
-                     f'{spacing()}{ind_heading(lv)}<w:jc w:val="both"/><w:outlineLvl w:val="{lv-1}"/>',
-                  rpr(SIZE_BODY, bold=HEADING_BOLD[lv]), next_id=st[f"內文{lv}"].style_id)
+        h = get_or_add_style(doc, HS(lv), f"lvl{lv}")
+        set_style(h, f'<w:numPr><w:ilvl w:val="{lv}"/><w:numId w:val="{NUM_ID}"/></w:numPr>'
+                     f'{sp2("heading")}{ind_heading(lv)}<w:jc w:val="both"/><w:outlineLvl w:val="{lv}"/>',
+                  rpr(SIZE_BODY, bold=HEADING_BOLD[lv]), next_id=f"body{lv}")
+    ch = get_or_add_style(doc, NAME_CHAPTER, "chapter")
+    set_style(ch, f'<w:numPr><w:ilvl w:val="0"/><w:numId w:val="{NUM_ID}"/></w:numPr>'
+                  f'{sp2("chapter")}<w:ind w:left="0" w:hanging="0"/><w:outlineLvl w:val="0"/>',
+              rpr(SIZE_CHAPTER, bold=CHAPTER_BOLD), next_id="body1")
     d = get_or_add_style(doc, "制定日期", "docdate")
-    set_style(d, f'{spacing()}<w:jc w:val="{ {"left":"left","center":"center","right":"right"}[DATE_ALIGN] }"/>',
+    set_style(d, f'{sp2("title")}<w:jc w:val="{ {"left":"left","center":"center","right":"right"}[DATE_ALIGN] }"/>',
               rpr(SIZE_SMALL))
     th = get_or_add_style(doc, "表格標題", "tblhead")
-    set_style(th, f'{spacing(0)}<w:jc w:val="center"/>', rpr(SIZE_BODY, bold=True))
+    set_style(th, f'{sp2("table")}<w:jc w:val="center"/>', rpr(SIZE_BODY, bold=True))
     tb = get_or_add_style(doc, "表格內文", "tblbody")
-    set_style(tb, f'{spacing(0)}<w:jc w:val="left"/>', rpr(SIZE_BODY))
+    set_style(tb, f'{sp2("table")}<w:jc w:val="left"/>', rpr(SIZE_BODY))
     set_style(st["Footer"], f'<w:tabs><w:tab w:val="center" w:pos="4819"/></w:tabs>{spacing(0)}<w:jc w:val="center"/>',
               rpr(SIZE_SMALL))
 
+    # 分節符號專用空段落：1 點固定行高、段距 0，避免分節符號放在內容段落造成最後一行被左右對齊撐開
+    sb = get_or_add_style(doc, "分節段落", "secbreak")
+    set_style(sb, '<w:spacing w:before="0" w:beforeLines="0" w:after="0" w:afterLines="0" w:line="20" w:lineRule="exact"/>',
+              rpr(1))
+    # 樣式庫只留規範樣式：其他內建樣式取消「快速樣式」（不刪除）
+    keep = {"Normal", NAME_TITLE, NAME_CHAPTER, "制定日期", "表格標題", "表格內文"} | \
+           {HS(lv) for lv in LEVELS} | {BS(lv) for lv in LEVELS}
+    for s_ in st:
+        q = s_.element.find(qn("w:qFormat"))
+        if q is not None and s_.name not in keep:
+            s_.element.remove(q)
+
     # 多層次自動編號（各級綁定標題樣式，下級在上級後重新起算）
-    lvls = ""
+    lvls = (f'<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{CHAPTER_FMT}"/>'
+            f'<w:pStyle w:val="chapter"/><w:suff w:val="nothing"/>'
+            f'<w:lvlText w:val="{CHAPTER_TEXT}"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="0" w:hanging="0"/></w:pPr>'
+            f'<w:rPr><w:rFonts w:hint="eastAsia"/></w:rPr></w:lvl>')
     for lv, (fmt, txt, hang, left) in LEVELS.items():
-        lvls += (f'<w:lvl w:ilvl="{lv-1}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
-                 f'<w:pStyle w:val="{st[f"Heading {lv}"].style_id}"/><w:suff w:val="{LEVEL_SUFFIX[lv]}"/>'
+        txt = re.sub(r"%(\d)", lambda m: "%" + str(int(m.group(1)) + 1), txt)
+        lvls += (f'<w:lvl w:ilvl="{lv}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+                 f'<w:pStyle w:val="lvl{lv}"/><w:suff w:val="{LEVEL_SUFFIX[lv]}"/>'
                  f'<w:lvlText w:val="{txt}"/><w:lvlJc w:val="left"/><w:pPr>{ind_heading(lv)}</w:pPr>'
                  f'<w:rPr><w:rFonts w:hint="eastAsia"/></w:rPr></w:lvl>')
     numbering = doc.part.numbering_part.element
@@ -327,6 +382,7 @@ PREFIX = {
     4: re.compile(r"^\s*(\d+)\s*[.．、](?!\d)\s*"),
     5: re.compile(r"^\s*[（(]\s*(\d+)\s*[)）]\s*[、.．]?\s*"),
 }
+CHAPTER_RE = re.compile(r"^\s*第\s*[一二三四五六七八九十百]+\s*章\s*[、.．]?\s*")
 ANY_PREFIX = [PREFIX[k] for k in (1, 3, 2, 5, 4)]
 
 
@@ -539,6 +595,8 @@ def run_checks(doc_type, ordered, flags_by_i):
     # 層級跳級
     last = 0
     for i, r, t in ordered:
+        if r == "chapter":
+            last = 0
         if r.startswith("h"):
             lv = int(r[1])
             if lv > last + 1:
@@ -564,27 +622,48 @@ def add_field(p, code):
     r4._r.append(parse_xml(f'<w:fldChar {nsdecls("w")} w:fldCharType="end"/>'))
 
 
-def make_sections(doc, start_elements):
-    """在每個附件開頭前插入分節符號。"""
+def make_sections(doc, starts):
+    """在每個附件、第二章起每一章的開頭前插入分節符號。starts: [(element, kind, info)]"""
     base = doc.sections[0]._sectPr
-    for el in start_elements:
-        prev = el.getprevious()
-        if prev is None or prev.tag != qn("w:p"):
-            prev = parse_xml(f'<w:p {nsdecls("w")}/>')
-            el.addprevious(prev)
+    for el, kind, _ in starts:
+        # 一律另建空段落承載分節符號（不放在內容段落上）
+        prev = parse_xml(f'<w:p {nsdecls("w")}><w:pPr><w:pStyle w:val="secbreak"/></w:pPr></w:p>')
+        el.addprevious(prev)
         pPr = prev.find(qn("w:pPr"))
         if pPr is None:
             pPr = parse_xml(f'<w:pPr {nsdecls("w")}/>'); prev.insert(0, pPr)
         sp = copy.deepcopy(base)
         for o in sp.findall(qn("w:type")):
             sp.remove(o)
-        sp.insert(0, parse_xml(f'<w:type {nsdecls("w")} w:val="nextPage"/>'))
+        for o in sp.findall(qn("w:footerReference")) + sp.findall(qn("w:headerReference")):
+            sp.remove(o)
         pPr.append(sp)
 
 
-def set_footers(doc, attachments, main_has_numbers):
+def set_chapter_break(doc, kinds, val):
+    """w:type 寫在「該節自己的」sectPr，描述該節如何開始：章→val，附件→下一頁。"""
+    for sec, k in zip(doc.sections, kinds):
+        if k == "main":
+            continue
+        sp = sec._sectPr
+        for o in sp.findall(qn("w:type")):
+            sp.remove(o)
+        sp.insert(0, parse_xml(f'<w:type {nsdecls("w")} w:val="{val if k == "chapter" else "nextPage"}"/>'))
+
+
+def add_body_end_bookmark(p_el):
+    p_el.append(parse_xml(f'<w:bookmarkStart {nsdecls("w")} w:id="9001" w:name="{BODY_END_BOOKMARK}"/>'))
+    p_el.append(parse_xml(f'<w:bookmarkEnd {nsdecls("w")} w:id="9001"/>'))
+
+
+def set_footers(doc, kinds, infos, main_has_numbers):
     secs = doc.sections
+    has_att = "att" in kinds
     for si, sec in enumerate(secs):
+        kind = kinds[si] if si < len(kinds) else "main"
+        if kind == "chapter":
+            sec.footer.is_linked_to_previous = True   # 頁尾與頁碼沿用前一節
+            continue
         sec.footer.is_linked_to_previous = False
         ft = sec.footer
         for p in ft.paragraphs[1:]:
@@ -593,15 +672,15 @@ def set_footers(doc, attachments, main_has_numbers):
         for r in list(p.runs):
             r._r.getparent().remove(r._r)
         p.style = doc.styles["Footer"]
-        if si == 0:
+        if kind == "main":
             if main_has_numbers:
                 p.add_run("第")
                 add_field(p, "PAGE")
                 p.add_run("頁，共")
-                add_field(p, "SECTIONPAGES" if attachments else "NUMPAGES")
+                add_field(p, f"PAGEREF {BODY_END_BOOKMARK}" if has_att else "NUMPAGES")
                 p.add_run("頁")
         else:
-            no = attachments[si - 1]["no"]
+            no = infos[si]["no"]
             p.add_run(f"附件{no}-")
             add_field(p, "PAGE")
             sp = sec._sectPr
@@ -621,7 +700,7 @@ def count_main_pages(path):
     pdf = os.path.join(out, os.path.splitext(os.path.basename(path))[0] + ".pdf")
     from pypdf import PdfReader
     pages = PdfReader(pdf).pages
-    main = sum(1 for pg in pages if not re.search(r"附件\d+-\d+", pg.extract_text() or ""))
+    main = sum(1 for pg in pages if not re.search(r"附件\s*\d+\s*-\s*\d+", pg.extract_text() or ""))
     return main, len(pages), pdf
 
 # ---------------- 主流程 ----------------
@@ -638,10 +717,10 @@ def main(extract_json, labels_json, out_path):
     doc = setup_document()
     # 讓自訂樣式 id 與程式內引用一致
     for name, sid in [("表格標題", "tblhead"), ("表格內文", "tblbody"), ("制定日期", "docdate")] + \
-                     [(f"內文{lv}", f"body{lv}") for lv in LEVELS]:
+                     [(BS(lv), f"body{lv}") for lv in LEVELS]:
         doc.styles[name].element.set(qn("w:styleId"), sid)
     for lv in LEVELS:
-        nxt = doc.styles[f"Heading {lv}"].element.find(qn("w:next"))
+        nxt = doc.styles[HS(lv)].element.find(qn("w:next"))
         nxt.set(qn("w:val"), f"body{lv}")
 
     if ex.get("source_docx"):
@@ -654,6 +733,7 @@ def main(extract_json, labels_json, out_path):
     counters = [0] * 6
     cur_level = 1
     ordered, flags_by_i, para_obj, start_elements = [], {}, {}, []
+    starts, dropped_breaks, chapter_no, in_att = [], [], 0, False
     pi = ti = 0
     for el in src_elems:
         is_text = isinstance(el, tuple)
@@ -663,6 +743,10 @@ def main(extract_json, labels_json, out_path):
             has_content = bool(text.strip()) or (not is_text and (el.findall(".//" + qn("w:drawing")) or el.findall(".//" + qn("w:br"))))
             role = role_of.get(i, "body")
             if role == "skip" or (DROP_EMPTY and not has_content and role == "body"):
+                continue
+            if (CHAPTER_SECTION_BREAK and role == "body" and not is_text and not text.strip()
+                    and not el.findall(".//" + qn("w:drawing")) and el.findall(".//" + qn("w:br"))):
+                dropped_breaks.append(i)   # 只有手動分頁／換行的空段落：改由分節處理
                 continue
             flags = set()
             if role.startswith("h") and role[1:].isdigit():
@@ -681,7 +765,7 @@ def main(extract_json, labels_json, out_path):
                     m = pat.match(text)
                     if m:
                         break
-                p = add_para(doc, f"Heading {lv}", None if is_text else el, src, True, flags,
+                p = add_para(doc, HS(lv), None if is_text else el, src, True, flags,
                              text=(text[m.end():] if m else text) if is_text else None)
                 if m and not is_text:
                     strip_prefix(p._p, m.end())
@@ -695,18 +779,31 @@ def main(extract_json, labels_json, out_path):
                         flags.add(f"編號改變：原「{m.group(0).strip()}」→ 新「{new_label}」，請確認文中引用")
                 elif m:
                     flags.add(f"原編號「{m.group(0).strip()}」與判定的{lv}級格式不同，已改為「{new_label}」")
+            elif role == "chapter":
+                chapter_no += 1
+                cur_level = 1
+                counters = [0] * 6
+                m = CHAPTER_RE.match(text)
+                p = add_para(doc, NAME_CHAPTER, None if is_text else el, src, True, flags,
+                             text=(text[m.end():] if m else text) if is_text else None)
+                if m and not is_text:
+                    strip_prefix(p._p, m.end())
+                if CHAPTER_SECTION_BREAK and chapter_no > 1 and not in_att:
+                    starts.append((p._p, "chapter", None))
             elif role in ("group", "title", "att_title"):
-                p = add_para(doc, "Title", None if is_text else el, src, True, flags,
+                p = add_para(doc, NAME_TITLE, None if is_text else el, src, True, flags,
                              text=text.strip() if is_text else None)
             elif role == "date":
                 p = add_para(doc, "制定日期", None if is_text else el, src, False, flags,
                              text=text.strip() if is_text else None)
             else:
                 lvl = 5 if role == "flag" else cur_level
-                p = add_para(doc, f"內文{lvl}", None if is_text else el, src, False, flags,
+                p = add_para(doc, BS(lvl), None if is_text else el, src, False, flags,
                              text=text.strip() if is_text else None)
             if i in att_starts:
                 start_elements.append(p._p)
+                starts.append((p._p, "att", att_starts[i]))
+                in_att = True
                 cur_level = 1
                 counters = [0] * 6
             ordered.append((i, role, text))
@@ -722,8 +819,15 @@ def main(extract_json, labels_json, out_path):
                 report.append((f"表格{t}", "；".join(sorted(flags))))
 
     run_checks(doc_type, ordered, flags_by_i)
+    kinds, infos = ["main"] + [k for _, k, _ in starts], [None] + [x for _, _, x in starts]
+    if starts:
+        make_sections(doc, starts)
+        set_chapter_break(doc, kinds, "continuous")
     if attachments:
-        make_sections(doc, start_elements)
+        first_att = next(e for e, k, _ in starts if k == "att")
+        add_body_end_bookmark(first_att.getprevious())
+    if dropped_breaks:
+        report.append(("全文", f"已移除 {len(dropped_breaks)} 個只有手動分頁／換行的空白段落（第 {', '.join(str(x+1) for x in dropped_breaks)} 段），章與章之間改用分節符號"))
 
     # 註解
     for i, msg in comments:
@@ -733,18 +837,25 @@ def main(extract_json, labels_json, out_path):
         runs = p.runs or [p.add_run("")]
         doc.add_comment(runs, text=msg, author=COMMENT_AUTHOR, initials="檢")
 
-    set_footers(doc, attachments, True)
+    set_footers(doc, kinds, infos, True)
     doc.save(out_path)
-    main_pages, total, pdf = count_main_pages(out_path)
+    main_pages, total, pdf = count_main_pages(out_path)   # 先以「接續本頁」估算
+    n_ch = kinds.count("chapter")
     if main_pages <= 1:
-        # 單頁文件不編頁碼
+        # 單頁文件不編頁碼；章節分節維持接續本頁，不刻意換頁
         doc2 = Document(out_path)
-        set_footers(doc2, attachments, False)
+        set_footers(doc2, kinds, infos, False)
         doc2.save(out_path)
         _, total, pdf = count_main_pages(out_path)
-        page_note = "本文 1 頁：依規範不編頁碼"
+        page_note = "本文 1 頁：依規範不編頁碼" + ("；章節分節為接續本頁，不換頁" if n_ch else "")
     else:
-        page_note = f"本文 {main_pages} 頁：頁尾置中「第X頁，共Y頁」"
+        if n_ch:
+            doc2 = Document(out_path)
+            set_chapter_break(doc2, kinds, "nextPage")
+            doc2.save(out_path)
+            main_pages, total, pdf = count_main_pages(out_path)
+        page_note = f"本文 {main_pages} 頁：頁尾置中「第X頁，共Y頁」" + (
+            f"；第二章起 {n_ch} 處分節（下一頁），頁碼延續" if n_ch else "")
 
     # 報告
     rp = os.path.splitext(out_path)[0] + "_檢查報告.md"
@@ -752,7 +863,7 @@ def main(extract_json, labels_json, out_path):
         f.write(f"# 排版檢查報告\n\n- 文件類型：{doc_type or '未指定（未檢查用語規則）'}\n")
         f.write(f"- 頁數（LibreOffice 估算，Word 可能差 1 頁）：共 {total} 頁；{page_note}\n")
         if attachments:
-            f.write("- 本文頁尾總頁數用 Word 的 SECTIONPAGES 欄位；LibreOffice 預覽會顯示錯誤的總頁數，以 Word 開啟為準\n")
+            f.write("- 本文頁尾總頁數＝本文最後一頁的頁碼（PAGEREF 書籤欄位），以 Word 開啟並更新欄位為準\n")
         if attachments:
             f.write(f"- 附件：{', '.join('附件'+str(a['no']) for a in attachments)}，各自獨立編碼「附件Z-X」\n")
         if ex.get("has_landscape_section"):
