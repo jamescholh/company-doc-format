@@ -80,7 +80,7 @@ python <SKILL>/scripts/build.py ex.json labels.json <原檔名>_排版.docx
 ### 5. 驗證與交付
 
 - 打開 `pdf_preview`（能轉成圖片就逐頁查看），確認編號、縮排、表格和頁尾都正確；輸出的 `degraded` 不是 null（沒有 LibreOffice、沒有 PDF 套件或轉檔失敗）時，`pdf_preview` 為 null，跳過這一步，並把 `degraded` 的原因告訴使用者、請他用 Word 確認頁碼與分章換頁
-- 交付 .docx，並在回覆中貼上檢查報告的「需確認的項目」
+- 交付 .docx，並在回覆中貼上檢查報告的「需確認的項目」。輸出的 `word_comments` 是 false 時（python-docx 1.2 以前的版本不支援註解），要告訴使用者這些項目沒有標在 Word 裡，只在報告中
 - 說明以下限制：
   - 頁數是 LibreOffice 估算，與 Word 可能差 1 頁；沒有 LibreOffice 時是程式粗估，可能差 1～2 頁。接近頁數邊界時請在 Word 確認
   - 有附件時，本文「共Y頁」是本文最後一頁的頁碼（PAGEREF 書籤欄位），要用 Word 開啟並更新欄位才會正確顯示
@@ -101,6 +101,7 @@ python <SKILL>/scripts/build.py ex.json labels.json <原檔名>_排版.docx
 
 ## 版本說明
 
+- 2026-12-11：python-docx 舊版（1.2 以前）沒有 `add_comment` 時，跳過 Word 註解、只列在報告，不中斷（Gemini 網頁版實測為 1.1.0）。
 - 第二版相容性更新（2026-12-10）：沒有 LibreOffice、沒有 PDF 套件或轉檔失敗時自動改用估算頁數、不中斷（輸出 `degraded` 說明原因）；`.doc` 無法轉檔時提示另存 .docx；PDF 讀取套件可用 pypdf 或 PyPDF2；新增「環境受限時」的處理方式（例如 Gemini 網頁版）。
 - 第二版（2026-12-10）：新增「章」一級、各層級分別設定行距、樣式改用中文名稱、二級不縮排、三～五級左縮排 1／2／3 字元、五級凸排 1.5 字元、章節分節。規範表與樣式範本見 `範本/` 資料夾。
 - 分享版（2026-12-09）。程式開頭的參數集中可調；`SOFFICE_PATH` 留空會自動尋找 LibreOffice。

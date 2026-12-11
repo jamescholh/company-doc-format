@@ -913,13 +913,15 @@ def main(extract_json, labels_json, out_path):
     if dropped_breaks:
         report.append(("全文", f"已移除 {len(dropped_breaks)} 個只有手動分頁／換行的空白段落（第 {', '.join(str(x+1) for x in dropped_breaks)} 段），章與章之間改用分節符號"))
 
-    # 註解
-    for i, msg in comments:
-        p = para_obj.get(i)
-        if p is None:
-            continue
-        runs = p.runs or [p.add_run("")]
-        doc.add_comment(runs, text=msg, author=COMMENT_AUTHOR, initials="檢")
+    # 註解（python-docx 1.2 起才有 add_comment；舊版只列在報告，不中斷）
+    comments_ok = hasattr(doc, "add_comment")
+    if comments_ok:
+        for i, msg in comments:
+            p = para_obj.get(i)
+            if p is None:
+                continue
+            runs = p.runs or [p.add_run("")]
+            doc.add_comment(runs, text=msg, author=COMMENT_AUTHOR, initials="檢")
 
     set_footers(doc, kinds, infos, True)
     doc.save(out_path)
@@ -956,13 +958,17 @@ def main(extract_json, labels_json, out_path):
             f.write(f"- 附件：{', '.join('附件'+str(a['no']) for a in attachments)}，各自獨立編碼「附件Z-X」\n")
         if ex.get("has_landscape_section"):
             f.write("- 來源有橫向頁面，已統一改為直向，請確認\n")
-        f.write("\n## 需確認的項目（已同步標成 Word 註解）\n\n")
+        if comments_ok:
+            f.write("\n## 需確認的項目（已同步標成 Word 註解）\n\n")
+        else:
+            f.write("\n## 需確認的項目（這個環境的 python-docx 版本不支援 Word 註解，只列在本報告）\n\n")
         if not report:
             f.write("- 無\n")
         for loc, msg in report:
             f.write(f"- {loc}：{msg}\n")
     print(json.dumps({"docx": out_path, "report": rp, "pdf_preview": pdf, "pages": total,
                       "main_pages": main_pages, "degraded": "；".join(DEGRADED) or None,
+                      "word_comments": comments_ok,
                       "issues": len(report)}, ensure_ascii=False))
 
 
