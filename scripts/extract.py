@@ -23,6 +23,9 @@ from docx import Document
 from docx.oxml.ns import qn
 
 LEVEL_PATTERNS = [
+    ("unit", re.compile(r"^\s*第\s*[一二三四五六七八九十百\d]+\s*單元")),
+    ("chapter", re.compile(r"^\s*第\s*[一二三四五六七八九十百\d]+\s*章")),
+    ("section", re.compile(r"^\s*第\s*[一二三四五六七八九十百\d]+\s*節")),
     ("h1", re.compile(r"^\s*[壹貳參叁肆伍陸柒捌玖拾]+\s*[、.．]")),
     ("h3", re.compile(r"^\s*[（(]\s*[一二三四五六七八九十]+\s*[)）]")),
     ("h2", re.compile(r"^\s*[一二三四五六七八九十]+\s*[、.．]")),
@@ -70,15 +73,43 @@ def to_docx(path):
     return None
 
 
+# 公司範本的樣式名稱 → 角色（已排過版的文件再處理時用）
+STYLE_ROLES = {"單元標題": "unit", "章標題": "chapter", "節標題": "section",
+               "一級標題": "h1", "二級標題": "h2", "三級標題": "h3", "四級標題": "h4", "五級標題": "h5",
+               "制定日期": "date", "表格標題": "body", "表格內文": "body"}
+STYLE_ROLES.update({f"{c}級內文": "body" for c in "一二三四五"})
+
+
+def _num_props(doc, p):
+    """依序找段落直接設定、段落樣式、父樣式（basedOn）的編號設定；回傳 (numPr 元素, 來源) 或 (None, None)。"""
+    ppr = p._p.pPr
+    numPr = ppr.find(qn("w:numPr")) if ppr is not None else None
+    if numPr is not None:
+        return numPr, "段落"
+    st = p.style.element if p.style is not None else None
+    seen = set()
+    while st is not None and id(st) not in seen:
+        seen.add(id(st))
+        sp = st.find(qn("w:pPr"))
+        n = sp.find(qn("w:numPr")) if sp is not None else None
+        if n is not None:
+            return n, "樣式"
+        b = st.find(qn("w:basedOn"))
+        st = doc.styles.element.find(f'{qn("w:style")}[@{qn("w:styleId")}="{b.get(qn("w:val"))}"]') if b is not None else None
+    return None, None
+
+
 def auto_num_hint(doc, p):
-    """來源段落若用 Word 自動編號，回傳該層的編號格式（Claude 判斷層級用）。"""
-    numPr = p._p.find(qn("w:pPr") + "/" + qn("w:numPr")) if p._p.pPr is not None else None
+    """來源段落若用 Word 自動編號（含樣式繼承），回傳該層的編號格式與起始值（Claude 判斷層級用）。"""
+    numPr, origin = _num_props(doc, p)
     if numPr is None:
         return None
     try:
         ilvl = numPr.find(qn("w:ilvl"))
         ilvl = ilvl.get(qn("w:val")) if ilvl is not None else "0"
         numId = numPr.find(qn("w:numId")).get(qn("w:val"))
+        if numId == "0":           # numId 0 = 取消編號
+            return None
         numbering = doc.part.numbering_part.element
         num = numbering.find(f'{qn("w:num")}[@{qn("w:numId")}="{numId}"]')
         absId = num.find(qn("w:abstractNumId")).get(qn("w:val"))
@@ -86,7 +117,11 @@ def auto_num_hint(doc, p):
         lvl = absn.find(f'{qn("w:lvl")}[@{qn("w:ilvl")}="{ilvl}"]')
         fmt = lvl.find(qn("w:numFmt")).get(qn("w:val"))
         txt = lvl.find(qn("w:lvlText")).get(qn("w:val"))
-        return f"{fmt} {txt} (ilvl={ilvl})"
+        start = lvl.find(qn("w:start"))
+        ov = num.find(f'{qn("w:lvlOverride")}[@{qn("w:ilvl")}="{ilvl}"]/{qn("w:startOverride")}')
+        st = (ov if ov is not None else start)
+        st = f", start={st.get(qn('w:val'))}" if st is not None else ""
+        return f"{fmt} {txt} (ilvl={ilvl}{st}, 來自{origin})"
     except Exception:
         return "auto-numbered"
 
@@ -127,7 +162,10 @@ def main(src, dst):
             text = para_text(el)
             hint = auto_num_hint(doc, p)
             g = guess_level(text)
-            if hint and g == "body":
+            sname = p.style.name if p.style is not None else None
+            if g in ("body", "empty") and text.strip() and sname in STYLE_ROLES:
+                g = STYLE_ROLES[sname]        # 公司範本樣式名稱
+            elif hint and g == "body":
                 g = "auto-numbered?"
             has_img = bool(el.findall(".//" + qn("w:drawing"))) or bool(el.findall(".//" + qn("w:pict")))
             try:
