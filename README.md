@@ -25,34 +25,25 @@
 
 ### 2. 放到你用的 AI 工具
 
-| 工具 | 放法 |
-|---|---|
-| Claude 網頁版／桌面版 | 把 `company-doc-format` 資料夾壓成 .zip，到「Customize > Skills」上傳 |
-| Claude Code | 放到專案的 `.claude/skills/company-doc-format/`，或所有專案共用的 `~/.claude/skills/company-doc-format/` |
-| Codex | 放到專案的 `.agents/skills/company-doc-format/` |
-| Antigravity | 放到專案的 `.agents/skills/company-doc-format/`，或所有專案共用的 `~/.gemini/config/skills/company-doc-format/` |
-| Gemini 網頁版（gemini.google.com） | 在 Skills 頁面上傳 `company-doc-format` 資料夾或 .zip（`SKILL.md` 要在最上層，總大小 100 MB 以內）。**可能無法執行 `scripts/` 的程式，不保證能產生排好的檔案**，見下方「免費版與付費版的差異」。能執行時也沒有 LibreOffice、不能安裝套件：.doc 要先另存成 .docx，頁數改用估算，沒有 PDF 預覽 |
-| 其他雲端環境（Claude Code、Codex 的雲端工作階段等） | 同 Claude Code、Codex 的放法。雲端環境多半沒有 LibreOffice，頁數改用估算；沒有 python-docx 時，AI 會先問你要不要安裝 |
+**免費方案就能用**（付費方案放法相同，用量較多）
+
+- **Claude 網頁版／桌面版：** 把 `company-doc-format` 資料夾壓成 .zip，到「Customize > Skills」上傳。要先開啟程式碼執行功能，見下方第 3 點。
+- **Codex 桌面 app：** 放到專案的 `.agents/skills/company-doc-format/`。
+- **Antigravity：** 放到專案的 `.agents/skills/company-doc-format/`，或所有專案共用的 `~/.gemini/config/skills/company-doc-format/`。免費方案每週有用量上限。
+- **Gemini 網頁版（gemini.google.com）：** 在 Skills 頁面上傳 `company-doc-format` 資料夾或 .zip（`SKILL.md` 要在最上層，總大小 100 MB 以內）。
+  - 不保證能產生排好的檔案：Google 的說明寫可以上傳 `.py`，但 2026-12-11 實測時無法執行 `scripts/` 的程式。遇到這種情況，它只能列出段落判定與不符規範之處，請改用其他工具排版。
+  - 能執行時也沒有 LibreOffice、不能安裝套件：.doc 要先另存成 .docx，頁數改用估算，沒有 PDF 預覽。
+  - 免費方案一次能讀的內容較少（約 32k tokens），文件較長時可能放不下；AI Plus 約 128k，AI Pro 與 Ultra 約 100 萬。
+
+**要付費方案才能用**
+
+- **Claude Code（Claude Pro 以上）：** 放到專案的 `.claude/skills/company-doc-format/`，或所有專案共用的 `~/.claude/skills/company-doc-format/`。
+- **Codex 終端機（CLI）與編輯器擴充（ChatGPT Plus 以上）：** 放法同 Codex 桌面 app。
+- **Claude Code、Codex 的雲端工作階段（Claude Pro、ChatGPT Plus 以上，依帳號開放情況）：** 放法同上。雲端環境多半沒有 LibreOffice，頁數改用估算；沒有 python-docx 時，AI 會先問你要不要安裝。
 
 放好後重新開啟工具，或開一個新對話。
 
-#### 免費版與付費版的差異
-
-2026-12-22 依各家公開說明整理。方案內容常變動，以各家官網與你帳號實際看到的為準；本 Skill 沒有逐一用各家免費帳號測試過。
-
-| 工具 | 免費版 | 付費版 |
-|---|---|---|
-| Claude 網頁版／桌面版 | 可以用。要先開啟程式碼執行功能，用量較少 | 可以用，用量較多；Team／Enterprise 由管理員開啟 |
-| Claude Code | 不能用，免費方案不含 Claude Code | Pro 以上可以用 |
-| Codex（在自己電腦上） | 方案包含 Codex，但只有桌面 app，用量較少 | Plus 以上可以用桌面 app、終端機（CLI）與編輯器擴充 |
-| Codex 雲端 | 不能用（Free、Go 都不含） | Plus 以上，依帳號開放情況 |
-| Antigravity | 可以用，每週有用量上限 | 可以用，用量較多 |
-| Gemini 網頁版 | 可以上傳 Skill，但一次能讀的內容較少（約 32k tokens），文件較長時可能放不下 | 可以上傳 Skill，能讀的內容較多（AI Plus 約 128k、AI Pro 與 Ultra 約 100 萬 tokens） |
-
-- **Gemini 網頁版：** Google 的說明寫可以上傳 `.py`（不能連網），也沒有說免費版與付費版有差別；但 2026-12-11 實測時，Gemini 回覆含 `scripts/*.py` 的 Skill 無法執行。遇到這種情況，它只能列出段落判定與不符規範之處，請改用表中其他工具產生排好的檔案。
-- **ChatGPT 網頁版：** 沒有測試過，不列入支援。OpenAI 的價格頁與說明文件對個人方案能不能用 Skills 寫法不一致。
-- **不想付費：** 可以先試 Claude 網頁版免費方案，不用在電腦上安裝軟體；或用 Antigravity，但電腦要先裝好下方第 3 點的軟體。
-- **公司文件：** 上傳前先確認公司允許使用這個工具與帳號，免費與個人帳號的資料使用方式可能和公司帳號不同。
+方案資訊於 2026-12-22 依公開說明整理，會變動，以各家官網與你帳號實際看到的為準；沒有逐一用免費帳號測試過。ChatGPT 網頁版沒有測試過，不列入支援。上傳公司文件前，先確認公司允許使用該工具與帳號。
 
 ### 3. 電腦要有的軟體
 
