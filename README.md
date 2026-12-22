@@ -25,14 +25,14 @@
 
 ### 2. 放到你用的 AI 工具
 
-| 需要的方案 | 工具 | 放法 | 注意事項 |
-|---|---|---|---|
-| **免費就能用** | Claude 網頁版／桌面版 | 把 `company-doc-format` 資料夾壓成 .zip，到「Customize > Skills」上傳 | 要先開啟程式碼執行功能，見下方第 3 點 |
-| **免費就能用** | Codex 桌面 app | 放到專案的 `.agents/skills/company-doc-format/` | 免費方案用量較少 |
-| **免費就能用** | Antigravity | 放到專案的 `.agents/skills/company-doc-format/`，或所有專案共用的 `~/.gemini/config/skills/company-doc-format/` | 免費方案每週有用量上限 |
-| **免費就能用** | Gemini 網頁版（gemini.google.com） | 在 Skills 頁面上傳 `company-doc-format` 資料夾或 .zip（`SKILL.md` 要在最上層，總大小 100 MB 以內） | **不保證能產生排好的檔案**：2026-12-11 實測無法執行 `scripts/` 的程式，只能列出段落判定與不符規範之處。<br>能執行時：.doc 要先另存成 .docx，頁數改用估算，沒有 PDF 預覽。<br>免費方案一次約讀 32k tokens，長文件可能放不下（AI Plus 約 128k，AI Pro 與 Ultra 約 100 萬） |
-| **Claude Pro 以上** | Claude Code | 放到專案的 `.claude/skills/company-doc-format/`，或所有專案共用的 `~/.claude/skills/company-doc-format/` | 雲端工作階段多半沒有 LibreOffice，頁數改用估算；沒有 python-docx 時，AI 會先問你要不要安裝 |
-| **ChatGPT Plus 以上** | Codex 終端機（CLI）、編輯器擴充、雲端 | 放到專案的 `.agents/skills/company-doc-format/` | 雲端依帳號開放情況，其餘同 Claude Code 的雲端說明 |
+| 工具（需要的方案） | 放法 | 注意事項 |
+|---|---|---|
+| Claude 網頁版／桌面版（免費就能用） | 把 `company-doc-format` 資料夾壓成 .zip，到「Customize > Skills」上傳 | 要先開啟程式碼執行功能，見下方第 3 點 |
+| Codex 桌面 app（免費就能用） | 放到專案的 `.agents/skills/company-doc-format/` | 免費方案用量較少 |
+| Antigravity（免費就能用） | 放到專案的 `.agents/skills/company-doc-format/`，或所有專案共用的 `~/.gemini/config/skills/company-doc-format/` | 免費方案每週有用量上限 |
+| Gemini 網頁版（免費就能用） | 在 gemini.google.com 的 Skills 頁面上傳 `company-doc-format` 資料夾或 .zip（`SKILL.md` 要在最上層，總大小 100 MB 以內） | **不保證能產生排好的檔案**：2026-12-11 實測無法執行 `scripts/` 的程式，只能列出段落判定與不符規範之處。<br>能執行時：.doc 要先另存成 .docx，頁數改用估算，沒有 PDF 預覽。<br>免費方案一次約讀 32k tokens，長文件可能放不下（AI Plus 約 128k，AI Pro 與 Ultra 約 100 萬） |
+| Claude Code（Claude Pro 以上） | 放到專案的 `.claude/skills/company-doc-format/`，或所有專案共用的 `~/.claude/skills/company-doc-format/` | 雲端工作階段多半沒有 LibreOffice，頁數改用估算；沒有 python-docx 時，AI 會先問你要不要安裝 |
+| Codex 終端機、編輯器擴充、雲端（ChatGPT Plus 以上） | 放到專案的 `.agents/skills/company-doc-format/` | 雲端依帳號開放情況，其餘同 Claude Code 的雲端說明 |
 
 放好後重新開啟工具，或開一個新對話。
 
