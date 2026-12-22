@@ -31,10 +31,28 @@
 | Claude Code | 放到專案的 `.claude/skills/company-doc-format/`，或所有專案共用的 `~/.claude/skills/company-doc-format/` |
 | Codex | 放到專案的 `.agents/skills/company-doc-format/` |
 | Antigravity | 放到專案的 `.agents/skills/company-doc-format/`，或所有專案共用的 `~/.gemini/config/skills/company-doc-format/` |
-| Gemini 網頁版（gemini.google.com） | 在 Skills 頁面上傳 `company-doc-format` 資料夾或 .zip（`SKILL.md` 要在最上層，總大小 100 MB 以內）。這個環境沒有 LibreOffice、不能安裝套件：.doc 要先另存成 .docx，頁數改用估算，沒有 PDF 預覽 |
+| Gemini 網頁版（gemini.google.com） | 在 Skills 頁面上傳 `company-doc-format` 資料夾或 .zip（`SKILL.md` 要在最上層，總大小 100 MB 以內）。**可能無法執行 `scripts/` 的程式，不保證能產生排好的檔案**，見下方「免費版與付費版的差異」。能執行時也沒有 LibreOffice、不能安裝套件：.doc 要先另存成 .docx，頁數改用估算，沒有 PDF 預覽 |
 | 其他雲端環境（Claude Code、Codex 的雲端工作階段等） | 同 Claude Code、Codex 的放法。雲端環境多半沒有 LibreOffice，頁數改用估算；沒有 python-docx 時，AI 會先問你要不要安裝 |
 
 放好後重新開啟工具，或開一個新對話。
+
+#### 免費版與付費版的差異
+
+2026-12-22 依各家公開說明整理。方案內容常變動，以各家官網與你帳號實際看到的為準；本 Skill 沒有逐一用各家免費帳號測試過。
+
+| 工具 | 免費版 | 付費版 |
+|---|---|---|
+| Claude 網頁版／桌面版 | 可以用。要先開啟程式碼執行功能，用量較少 | 可以用，用量較多；Team／Enterprise 由管理員開啟 |
+| Claude Code | 不能用，免費方案不含 Claude Code | Pro 以上可以用 |
+| Codex（在自己電腦上） | 方案包含 Codex，但只有桌面 app，用量較少 | Plus 以上可以用桌面 app、終端機（CLI）與編輯器擴充 |
+| Codex 雲端 | 不能用（Free、Go 都不含） | Plus 以上，依帳號開放情況 |
+| Antigravity | 可以用，每週有用量上限 | 可以用，用量較多 |
+| Gemini 網頁版 | 可以上傳 Skill，但一次能讀的內容較少（約 32k tokens），文件較長時可能放不下 | 可以上傳 Skill，能讀的內容較多（AI Plus 約 128k、AI Pro 與 Ultra 約 100 萬 tokens） |
+
+- **Gemini 網頁版：** Google 的說明寫可以上傳 `.py`（不能連網），也沒有說免費版與付費版有差別；但 2026-12-11 實測時，Gemini 回覆含 `scripts/*.py` 的 Skill 無法執行。遇到這種情況，它只能列出段落判定與不符規範之處，請改用表中其他工具產生排好的檔案。
+- **ChatGPT 網頁版：** 沒有測試過，不列入支援。OpenAI 的價格頁與說明文件對個人方案能不能用 Skills 寫法不一致。
+- **不想付費：** 可以先試 Claude 網頁版免費方案，不用在電腦上安裝軟體；或用 Antigravity，但電腦要先裝好下方第 3 點的軟體。
+- **公司文件：** 上傳前先確認公司允許使用這個工具與帳號，免費與個人帳號的資料使用方式可能和公司帳號不同。
 
 ### 3. 電腦要有的軟體
 
@@ -109,7 +127,7 @@ AI 會先列一張表，告訴你每一段被判成哪一級。最前面會標�
 - 表格裡再包表格時，只做基本處理，請人工確認
 - 編號比凸排寬時（例如 10.、(10)），折行對齊可能有些微落差
 - 不支援 PDF、Google 文件、簡報、試算表
-- 在如 Gemini 等雲端環境（多半沒有 LibreOffice）：.doc 需先另存 .docx；頁數是程式粗估（可能差 1～2 頁），請在 Word 確認頁碼與分章換頁；若環境連 python-docx 都沒有，AI 只會列出段落判定與不符規範之處，不會產生排好的檔案
+- 在如 Gemini 等雲端環境（多半沒有 LibreOffice）：.doc 需先另存 .docx；頁數是程式粗估（可能差 1～2 頁），請在 Word 確認頁碼與分章換頁；若環境連 python-docx 都沒有，或不能執行 `scripts/` 的程式，AI 只會列出段落判定與不符規範之處，不會產生排好的檔案
 
 ## 規範內容
 
