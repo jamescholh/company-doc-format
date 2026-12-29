@@ -18,9 +18,12 @@ PREVIEW_CHARS = 120          # 每段預覽字數（JSON 內 text 欄位仍保�
 SOFFICE_PATH = ""          # LibreOffice 的 soffice 完整路徑；留空則自動尋找
 # ======================
 
-import json, os, re, subprocess, sys, tempfile
-from docx import Document
-from docx.oxml.ns import qn
+import json, os, re, sys, tempfile
+
+
+def qn(tag):
+    from docx.oxml.ns import qn as expand
+    return expand(tag)
 
 LEVEL_PATTERNS = [
     ("unit", re.compile(r"^\s*第\s*[一二三四五六七八九十百\d]+\s*單元")),
@@ -61,6 +64,7 @@ def to_docx(path):
     if ext == ".docx":
         return path
     if ext == ".doc":
+        import subprocess
         out = tempfile.mkdtemp()
         try:
             soffice = find_soffice()
@@ -141,18 +145,13 @@ def para_text(p_el):
     return "".join(out)
 
 
-def main(src, dst):
-    docx_path = to_docx(src)
-    blocks = []
-    if docx_path is None:  # 純文字
-        with open(src, encoding="utf-8") as f:
-            for i, line in enumerate(f.read().splitlines()):
-                blocks.append({"kind": "p", "i": i, "text": line, "guess": guess_level(line)})
-        json.dump({"source_docx": None, "source_text": src, "blocks": blocks}, open(dst, "w", encoding="utf-8"),
-                  ensure_ascii=False, indent=1)
-        return
+def text_blocks(text):
+    return [{"kind": "p", "i": i, "text": line, "guess": guess_level(line)}
+            for i, line in enumerate(text.splitlines())]
 
-    doc = Document(docx_path)
+
+def inspect_docx(doc, docx_path):
+    blocks = []
     from docx.table import Table
     from docx.text.paragraph import Paragraph
     i = t = 0
@@ -190,8 +189,19 @@ def main(src, dst):
             t += 1
     # 來源有橫向頁面時提示
     landscape = any(s.orientation == 1 for s in doc.sections)
-    json.dump({"source_docx": docx_path, "has_landscape_section": landscape, "blocks": blocks},
-              open(dst, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    return {"source_docx": docx_path, "has_landscape_section": landscape, "blocks": blocks}
+
+
+def main(src, dst):
+    docx_path = to_docx(src)
+    if docx_path is None:
+        with open(src, encoding="utf-8-sig") as f:
+            data = {"source_docx": None, "source_text": src, "blocks": text_blocks(f.read())}
+    else:
+        from docx import Document
+        data = inspect_docx(Document(docx_path), docx_path)
+    with open(dst, "x", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
 
 
 if __name__ == "__main__":

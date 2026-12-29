@@ -1,128 +1,97 @@
-# 公司文件排版 Skill（company-doc-format）
+# 公司文件排版 Skill
 
-讓 AI 把 Word 文件排成公司《文件排版規則》的格式，並檢查排版與用語是否符合規範。
+這個工具依照公司的第二版排版規則，整理 Word 文件或純文字。工具會先列出標題層級、表格標題列和日期等需要確認的地方。你確認後，才會產生新的 **Word 文件和檢查報告**。原檔保留，用語問題只提醒。
 
-支援 Claude Code、Codex、Antigravity，共用同一個資料夾，不用另外改寫。
+第一次使用，建議先用 **Claude 免費版**或 **Antigravity 個人免費版**試排。安裝包已附範例，不用先上傳公司文件。已安裝的使用者可直接看[試排與日常使用](#試排與日常使用)。
 
-## 它會做什麼
+## 選擇平台與下載
 
-- 判斷每一段是集團名稱、表單名稱、單元／章／節（選用）、一到五級標題、內文、制定日期、表格或附件
-- 先把判斷結果列給你確認，確認後才排版
-- 套用字型、字級、縮排（一律用公分）、行距、表格、頁碼等規範，樣式名稱統一為「章標題」「一級標題」「一級內文」等
-- 檢查用語規則（例如規範類標題、制定日期格式），只標出來提醒，不會改你的文字
-- 另存新檔，不改原檔；需要你確認的地方會寫成 Word 註解，並附一份檢查報告
+點選平台名稱看安裝步驟。請用表內的下載連結，GitHub 的「Code → Download ZIP」會下載整份專案，不能直接當成安裝包。
 
-能處理的檔案：.docx、.doc，或直接貼上的文字。
-
-## 第一次使用：安裝
-
-### 1. 取得檔案
-
-- 直接下載：在本頁按綠色的「Code」→「Download ZIP」，解壓縮後會得到 `company-doc-format-main` 資料夾，**把資料夾名稱改成 `company-doc-format`**。
-- 會用 git 的人：`git clone https://github.com/jamescholh/company-doc-format.git`
-
-資料夾裡要有 `SKILL.md`、`規範摘要.md`、`安裝說明.md`、`scripts` 和 `範本` 資料夾。
-
-### 2. 放到你用的 AI 工具
-
-| 工具（需要的方案） | 放法 | 注意事項 |
+| 平台 | 免費方案能做什麼 | 需要的檔案 |
 |---|---|---|
-| Claude 網頁版／桌面版（免費就能用） | 把 `company-doc-format` 資料夾壓成 .zip，到「Customize > Skills」上傳 | 要先開啟程式碼執行功能，見下方第 3 點 |
-| Codex 桌面 app（免費就能用） | 放到專案的 `.agents/skills/company-doc-format/` | 免費方案用量較少 |
-| Antigravity（免費就能用） | 放到專案的 `.agents/skills/company-doc-format/`，或所有專案共用的 `~/.gemini/config/skills/company-doc-format/` | 免費方案每週有用量上限 |
-| Gemini 網頁版（免費就能用） | 在 gemini.google.com 的 Skills 頁面上傳 `company-doc-format` 資料夾或 .zip（`SKILL.md` 要在最上層，總大小 100 MB 以內） | **不保證能產生排好的檔案**：2026-12-11 實測無法執行 `scripts/` 的程式，只能列出段落判定與不符規範之處。<br>能執行時：.doc 要先另存成 .docx，頁數改用估算，沒有 PDF 預覽。<br>免費方案一次約讀 32k tokens，長文件可能放不下（AI Plus 約 128k，AI Pro 與 Ultra 約 100 萬） |
-| Claude Code（Claude Pro 以上） | 放到專案的 `.claude/skills/company-doc-format/`，或所有專案共用的 `~/.claude/skills/company-doc-format/` | 雲端工作階段多半沒有 LibreOffice，頁數改用估算；沒有 python-docx 時，AI 會先問你要不要安裝 |
-| Codex 終端機、編輯器擴充、雲端（ChatGPT Plus 以上） | 放到專案的 `.agents/skills/company-doc-format/` | 雲端依帳號開放情況，其餘同 Claude Code 的雲端說明 |
+| [Claude](#claude) | 可上傳 Skill，需開啟程式執行與檔案建立 | [下載通用包][standard]，直接上傳 ZIP |
+| [Antigravity](#antigravity) | 個人帳號可在 Google 雲端執行 | [下載通用包][standard]，解壓後上傳資料夾 |
+| [Gemini](#gemini) | 可試匯入，能否產生 Word 要先試排 | [下載 Gemini 專用包][gemini]，直接上傳 ZIP |
+| [ChatGPT](#chatgpt) | 可用一般對話協助檢查，製檔受工具和額度限制 | [複製網頁版提示](網頁版提示.txt)，免安裝 |
+| [Codex](#codex) | 可用電腦本機模式，Free 和 Go 不含 Codex Cloud | [下載通用包][standard]，解壓後放進專案 |
+| [Claude Code](#claude-code) | 網頁版及 App 的雲端工作階段需要 Pro 等支援方案 | 免費使用者請改用 [Claude](#claude) |
 
-放好後重新開啟工具，或開一個新對話。
+> **公司文件不能上雲時，請勿上傳。** 排版程式會讀取原檔，預設回傳給 AI 的摘要不含段落或表格原文。但平台仍可能解析、保存上傳的檔案。可改用[本機離線排版](安裝說明.md)，全程不用 AI 帳號。
 
-方案資訊於 2026-12-22 依公開說明整理，會變動，以各家官網與你帳號實際看到的為準；沒有逐一用免費帳號測試過。ChatGPT 網頁版沒有測試過，不列入支援。上傳公司文件前，先確認公司允許使用該工具與帳號。
+## 各平台安裝方式
 
-### 3. 電腦要有的軟體
+### Claude
 
-Claude 網頁版／桌面版：不用在電腦上安裝，但帳號要開啟「程式碼執行與檔案建立」功能（Team／Enterprise 方案由管理員設定）。
+1. 登入 [Claude](https://claude.ai/)，在設定中開啟「建立及編輯檔案」或「程式碼執行與檔案建立」。
+2. 點 **Plugins → Add → Upload plugin**，選擇下載的 `company-doc-format.zip`，不用解壓。舊介面請到 **Customize → Skills → ＋ → Upload a skill**。
+3. 啟用 `company-doc-format`，開新對話，照下方「試排與日常使用」操作。
 
-在自己電腦上執行的工具（Claude Code、Codex、Antigravity）需要：
+免費版有用量限制。公司帳號若沒有上傳或執行選項，請先確認管理員設定。[Claude 官方說明](https://support.claude.com/en/articles/12512180-use-skills-in-claude)
 
-- Python 3
-- Python 套件 python-docx、pypdf：在終端機執行 `pip install python-docx pypdf`
-- LibreOffice：處理 .doc 檔和判斷頁數時會用到。裝在預設位置會自動找到；裝在其他地方時，把 `soffice` 的完整路徑填進 `scripts/extract.py` 和 `scripts/build.py` 開頭的 `SOFFICE_PATH`
+### Antigravity
 
-**公司電腦安裝軟體前，請先確認符合公司資訊規範。** 不確定的話先問公司的文件管理負責人。
+1. 解壓 `company-doc-format.zip`，找到裡面直接放著 `SKILL.md` 的 `company-doc-format` 資料夾。
+2. 登入 [Antigravity 網頁版](https://antigravity.google.com/)，選 **Remote Agents**，在 **Plugins → Skills → Add Skill** 上傳整個資料夾。
+3. 開一個雲端對話試排。可用同一帳號在 App 選 Remote Agents 繼續操作。
 
-### 4. 填入公司資料（選用）
+個人免費帳號有用量限制。公司帳號須符合方案和管理員設定。**Remote Control** 會在自己的電腦上執行，電腦必須保持開機。[Antigravity 官方說明](https://antigravity.google/docs/remote-agents/)
 
-打開 `scripts/build.py`，開頭的參數區可以依公司調整：
+### Gemini
 
-- `GROUP_NAME_REGULATION`：規範類文件第一行應有的集團全名。填了才會檢查第一行是否寫對；留空則不檢查。
-- 字型、字級、縮排（公分）、表格寬度等數值都在同一區，公司規則不同時直接改這裡，並同步修改 `規範摘要.md`。
+1. 年滿 18 歲並登入 [Gemini 網頁版](https://gemini.google.com/)，點 **Customize → Skills → Create → Upload**。
+2. 上傳 `company-doc-format-gemini.zip`，檢查名稱後按 **Create**。這個包的最外層就有 `SKILL.md`。
+3. 開新對話，輸入 `/` 或 `@` 選取 `company-doc-format`，再試排。手機和 Mac 版可用同一帳號查看技能。
 
-## 怎麼用
+若匯入後無法執行隨附程式，可改貼[網頁版提示](網頁版提示.txt)檢查段落，或換到 Claude、Antigravity 試排。[Gemini 官方說明](https://support.google.com/gemini/answer/17094296?hl=zh-Hant)
 
-### 1. 交給 AI
+### ChatGPT
 
-附上檔案或貼上文字，說一句：
+1. 在 [ChatGPT](https://chatgpt.com/) 免費網頁版或 App 開新對話，貼上[網頁版提示](網頁版提示.txt)的全文。
+2. 貼上[範例文字](sample.txt)，或只提供已移除機密資訊的段號、標題與表格結構，請它列出判定表。
+3. 若你同意平台直接讀檔，且對話支援 Word 製檔，可附上[公司 Word 範本](範本/公司文件樣式範本-第二版.docx)與獲准上傳的文件。確認判定後說「照這樣排，請另存 Word 草稿」。
 
-- 「幫我把這份 Word 套公司格式」
-- 「這份規範的排版和用語有沒有符合規定」
-- 「把這段文字排成公司的表單格式」
+個人免費版有[檔案上傳與資料分析額度](https://help.openai.com/en/articles/9275245-chatgpt-free-tier-faq)，[自訂 Skill 上傳](https://help.openai.com/en/articles/20001066-skills-in-chatgpt)未列為個人免費版功能。一般對話產生的草稿須自行核對格式。沒有製檔工具時，只能取得檢查結果。
 
-### 2. 確認段落判斷（這一步不能跳過）
+### Codex
 
-AI 會先列一張表，告訴你每一段被判成哪一級。最前面會標出「需確認」的項目，例如：
+1. 使用 ChatGPT 免費帳號，在電腦的 Codex 桌面模式、命令列或編輯器擴充功能開啟本機專案。
+2. 解壓通用包，把資料夾放到專案的 `.agents/skills/company-doc-format/`，確認裡面有 `SKILL.md`。
+3. 開新對話，指定使用 `company-doc-format` 試排。本機需有 Python。
 
-- 原本的編號會被改掉的段落（例如原本跳號、或字形跟規範不同）
-- 超過五級、無法判斷層級的段落（不會自行套格式，留給你處理）
-- 沒有編號、只靠上下文判斷的標題
+網頁版或 App 選用 **Codex Cloud** 時，須具備符合資格的 Plus 或其他支援方案。只在本機執行程式，仍可能把對話送到雲端模型。需完全離線時請看[本機操作](安裝說明.md)。[Codex 官方說明](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)
 
-有判錯的直接告訴 AI，例如「第 12 段應該是三級」。確認沒問題後回「照這樣排」。
+### Claude Code
 
-### 3. 收檔案、看檢查結果
+免費帳號請使用上方的 [Claude 一般對話](#claude)。[Claude Code 網頁版](https://claude.ai/code)與 App 的 **Cloud** 工作階段需要 Pro 等支援方案。
 
-你會拿到：
+已有資格者，把通用包解壓至專案的 `.claude/skills/company-doc-format/`。確認雲端專案內看得到這個資料夾後，開新工作階段試排。請勿把公司文件提交到 GitHub。[Claude Code 官方說明](https://code.claude.com/docs/en/claude-code-on-the-web)
 
-- `<原檔名>_排版.docx`：排好的文件，需要確認的地方有 Word 註解
-- 檢查報告：列出所有需要你處理的項目，例如缺少制定日期、集團名稱寫法不符、日期補了 0
+## 試排與日常使用
 
-**用語問題 AI 只提醒、不修改，請自己決定要不要改。**
+**第一次先試排。** 安裝好 Skill 後，把這句貼到新對話。
 
-### 4. 用 Word 打開檢查
+> 請用 company-doc-format 裡的 sample.txt 試排，先給我下載段落判定表，等我確認再排版。不要安裝套件或連網搜尋。
 
-- 縮排、編號、頁尾頁碼請以 Word 顯示為準
-- 頁數接近邊界時（例如剛好 1 頁或 2 頁），頁碼可能跟預期不同，請在 Word 確認
-- 有附件時，本文的「共Y頁」要用 Word 開啟並更新欄位才會顯示正確數字
-- 有分單元或章時，第二個單元、第二章起前面有分節符號（節不分節），頁碼延續；之後要讓某一章的頁首或頁碼不同，在 Word 取消該節的「連結到前一節」即可
-- 標題落在頁底時，請在 Word 手動調整
+範例有 **8 段、2 個一級標題、1 個二級標題、1 項日期提醒**。月份刻意寫成「03」，排版後應保留原文。回覆「照這樣排」，確認能下載並開啟 Word 和檢查報告，再處理正式文件。
 
-## 常見問題
+**平常只需三步。**
 
-**Word 的段落設定顯示「字元」而不是公分？**
-這是 Word 本身的顯示設定：「檔案 → 選項 → 進階 → 顯示」，取消勾選「以字元寬度為單位」。
+1. **選擇文件。** 附上獲准上傳的 `.docx`，說「請套公司格式，先給我判定表」。只想檢查時，到這一步就可以停止。
+2. **核對判定。** 開啟判定表，確認編號、標題層級和表頭列數。若有誤，直接說「第 4 段改成二級標題，表 1 前兩列是標題列」。收到新版後再核對。
+3. **確認並下載。** 回覆「照這樣排」。下載 `原檔名_排版.docx` 和 `原檔名_排版_檢查報告.md`。報告可用記事本開啟。請用 Word 確認編號、換頁和頁尾，有附件時更新欄位。
 
-**AI 說找不到 LibreOffice？**
-.doc 檔需要 LibreOffice 轉檔。可以先在 Word 另存成 .docx 再交給 AI，或照上方「電腦要有的軟體」安裝。
+## 使用限制
 
-**文件裡的註腳、文字方塊、圖表不見了？**
-這些目前無法搬移，檢查報告會列出位置，請從原檔手動補回。
+- **檔案格式**　支援 `.docx`、UTF-8 的 `.txt` 和 `.md`。純文字每行一段。舊版 `.doc` 請先用 Word 另存成 `.docx`。單檔上限 48 MiB，Word 檔解壓後上限 96 MiB。平台可能另有較低上限。
+- **基本模式**　有 Python 就能處理文字和簡單表格，無須安裝套件。表格改為等寬，編號從一開始，不保留局部格式，不支援圖片、合併儲存格、分章換頁、附件獨立頁碼或 Word 註解。
+- **進階模式**　環境已有 `python-docx` 時會自動使用，可處理更多表格、圖片、分章和附件。1.2 版起可寫入 Word 註解。原有註解和超連結可能移除或轉成文字。含修訂、欄位、文字方塊、圖表或註腳的文件可能停止處理。
+- **檢查範圍**　判定表會檢查標題、日期和段落層級。頁數為估算值，無法保證原檔每個字型、縮排或實際分頁都符合規範。
+- **資料保護**　隨附排版程式不需連網、安裝套件或存取雲端硬碟。判定表和報告可能有原文節錄，請和原檔一樣保管。
 
-## 已知限制
+方案資訊於 2026 年 12 月 29 日依各平台官方文件整理。帳號、地區、額度和管理員設定會影響可用功能。未逐一用各平台的免費帳號實測，請先用範例確認。
 
-- 橫向頁面會一律改成直向
-- 表格裡再包表格時，只做基本處理，請人工確認
-- 編號比凸排寬時（例如 10.、(10)），折行對齊可能有些微落差
-- 不支援 PDF、Google 文件、簡報、試算表
-- 在如 Gemini 等雲端環境（多半沒有 LibreOffice）：.doc 需先另存 .docx；頁數是程式粗估（可能差 1～2 頁），請在 Word 確認頁碼與分章換頁；若環境連 python-docx 都沒有，或不能執行 `scripts/` 的程式，AI 只會列出段落判定與不符規範之處，不會產生排好的檔案
+[本機排版與更新方式](安裝說明.md) · [排版規範摘要](規範摘要.md) · [第二版規範表](範本/文件排版規則%28第二版%29.xlsx) · [Word 樣式範本](範本/公司文件樣式範本-第二版.docx)
 
-## 規範內容
-
-字型、字級、縮排數值、表格、頁碼與用語規則，見 [`規範摘要.md`](規範摘要.md)。規範的正本是公司的《文件排版規則》Excel，兩者不同時以 Excel 為準。
-
-`範本/` 資料夾有兩個參考檔（集團名稱已改成「○○事業集團」）：
-
-- `文件排版規則(第二版).xlsx`：第二版規範表，含「改版說明」工作表
-- `公司文件樣式範本-第二版.docx`：已設定好各級樣式的 Word 範本，可直接用來寫新文件或對照效果
-
-## 問題回報與更新
-
-- 排版結果有錯，或規範有更新：請聯絡公司的文件管理負責人，並附上原檔和排出來的檔案
-- 本儲存庫有新版本時，重新下載並覆蓋原本的 `company-doc-format` 資料夾即可
+[standard]: https://raw.githubusercontent.com/jamescholh/company-doc-format/main/dist/company-doc-format.zip
+[gemini]: https://raw.githubusercontent.com/jamescholh/company-doc-format/main/dist/company-doc-format-gemini.zip

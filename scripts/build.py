@@ -71,13 +71,18 @@ SPACING = {
 }
 # ========================================================================
 
-import copy, io, json, os, re, subprocess, sys, tempfile
-from docx import Document
-from docx.shared import Cm, Pt
-from docx.oxml import parse_xml
-from docx.oxml.ns import qn as _qn, nsdecls
+import copy, io, json, os, re, sys, tempfile
 
-_EXTRA_NS = {"mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+try:
+    from docx import Document
+    from docx.shared import Cm, Pt
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import qn as _qn, nsdecls
+except ImportError:
+    Document = None
+
+_EXTRA_NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+             "mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
              "c": "http://schemas.openxmlformats.org/drawingml/2006/chart"}
 
 
@@ -417,7 +422,22 @@ def cn2int(s):
 def int2label(level, n):
     small = "零一二三四五六七八九"
     big = "零壹貳參肆伍陸柒捌玖"
+    if level in (4, 5):
+        return f"{n}." if level == 4 else f"({n})"
+
     def cn(n, digits, ten):
+        if n >= 10000:
+            return str(n)
+        for unit, word in ((1000, "仟" if ten == "拾" else "千"),
+                           (100, "佰" if ten == "拾" else "百")):
+            if n >= unit:
+                hi, lo = divmod(n, unit)
+                prefix = digits[hi] + word
+                if not lo:
+                    return prefix
+                gap = digits[0] if lo < unit // 10 else ""
+                one = digits[1] if 10 <= lo < 20 else ""
+                return prefix + gap + one + cn(lo, digits, ten)
         if n < 10: return digits[n]
         if n < 20: return ten + (digits[n % 10] if n % 10 else "")
         return digits[n // 10] + ten + (digits[n % 10] if n % 10 else "")
@@ -706,6 +726,7 @@ def set_footers(doc, kinds, infos, main_has_numbers):
 
 
 def count_main_pages(path, has_att=False):
+    import subprocess
     out = tempfile.mkdtemp()
     subprocess.run([find_soffice(), "--headless", "--convert-to", "pdf", "--outdir", out, path],
                    check=True, capture_output=True, timeout=180)
@@ -749,11 +770,12 @@ def _wchars(text):
     return sum(0.5 if ord(c) < 128 else 1 for c in text)
 
 
-def estimate_main_pages(path, kinds, chapter_newpage):
+def estimate_main_pages(path, kinds, chapter_newpage, *, body=None):
     """沒有 LibreOffice 時估算本文頁數：每行以文件格線 18 點計，段距 1 行以 12 點計，依各樣式的縮排、行距、段距與表格列數加總。
     用 4 份測試文件與 LibreOffice 實際頁數校準（6／3／3／1 頁皆一致），只用於決定是否編頁碼與分章是否換頁。"""
     import math
-    d = Document(path)
+    if body is None:
+        body = Document(path).element.body
     line_pt = 18
     page_pt = (PAGE_H_CM - 2 * MARGIN_CM) / 2.54 * 72
     text_cm = PAGE_W_CM - 2 * MARGIN_CM
@@ -764,7 +786,7 @@ def estimate_main_pages(path, kinds, chapter_newpage):
         sid_info[f"body{lv}"] = ("body", left)
     sec_kinds = iter(kinds[1:])
     pages, used = 1, 0.0
-    for el in d.element.body.iterchildren():
+    for el in body:
         if el.tag == qn("w:p"):
             ps = el.find(qn("w:pPr") + "/" + qn("w:pStyle"))
             sid = ps.get(qn("w:val")) if ps is not None else "Normal"
@@ -800,11 +822,13 @@ def estimate_main_pages(path, kinds, chapter_newpage):
 DEGRADED = []   # 改用估算頁數的原因（空清單 = 用 LibreOffice 實際算頁）
 
 
-def get_pages(path, kinds, chapter_newpage):
+def get_pages(path, kinds, chapter_newpage, estimate_only=False):
     """回傳 (本文頁數, 全部頁數, PDF 預覽路徑)。
     沒有 LibreOffice、沒有 pypdf／PyPDF2、或轉檔失敗時，改用估算頁數且不中斷，PDF 為 None。"""
     reason = None
-    if not soffice_available():
+    if estimate_only:
+        reason = "雲端模式未啟動 LibreOffice"
+    elif not soffice_available():
         reason = "這個環境沒有 LibreOffice"
     else:
         try:
@@ -980,12 +1004,38 @@ def int2cn(n):
 def main(extract_json, labels_json, out_path):
     ex = json.load(open(extract_json, encoding="utf-8"))
     lb = json.load(open(labels_json, encoding="utf-8"))
+    if Document is None:
+        raise SystemExit("未安裝 python-docx，請改用 scripts/cloud.py。")
+    return generate(ex, lb, out_path)
+
+
+def generate(ex, lb, out_path, *, estimate_only=False):
+    """供雲端入口直接傳入記憶體內的擷取結果與標註，無須另存全文。"""
+    report.clear()
+    comments.clear()
+    DEGRADED.clear()
+    if os.path.lexists(out_path) or os.path.lexists(os.path.splitext(out_path)[0] + "_檢查報告.md"):
+        raise SystemExit("輸出檔案已存在，請選擇新檔名。")
     role_of = {int(x["i"]): x["role"] for x in lb.get("paragraphs", [])}
     head_rows = {int(x["t"]): int(x.get("header_rows", 1)) for x in lb.get("tables", [])}
     attachments = sorted(lb.get("attachments", []), key=lambda a: a["start_i"])
     att_starts = {int(a["start_i"]): a for a in attachments}
     doc_type = lb.get("doc_type")
 
+    para_ids = {b["i"] for b in ex["blocks"] if b["kind"] == "p"}
+    table_rows = {b["t"]: b["rows"] for b in ex["blocks"] if b["kind"] == "table"}
+    valid = {"body", "group", "title", "att_title", "date", "flag", "skip", *STRUCT,
+             *(f"h{i}" for i in LEVELS)}
+    if (len(role_of) != len(lb.get("paragraphs", [])) or not role_of.keys() <= para_ids
+            or any(r not in valid for r in role_of.values())):
+        raise SystemExit("段落標註重複、超出範圍或角色不明。請重新確認。")
+    if (len(head_rows) != len(lb.get("tables", []))
+            or any(t not in table_rows or not 0 <= n <= table_rows[t] for t, n in head_rows.items())):
+        raise SystemExit("表格編號或標題列數有誤。請重新確認。")
+    if (len(att_starts) != len(attachments)
+            or set(att_starts) != {i for i, r in role_of.items() if r == "att_title"}
+            or any(type(a.get("no")) is not int or a["no"] < 1 for a in attachments)):
+        raise SystemExit("附件起始段落或編號有誤。請對照附件標題重新確認。")
     doc = setup_document()
     # 讓自訂樣式 id 與程式內引用一致
     for name, sid in [("表格標題", "tblhead"), ("表格內文", "tblbody"), ("制定日期", "docdate")] + \
@@ -1131,21 +1181,21 @@ def main(extract_json, labels_json, out_path):
 
     set_footers(doc, kinds, infos, True)
     doc.save(out_path)
-    main_pages, total, pdf = get_pages(out_path, kinds, False)   # 先以「接續本頁」估算
+    main_pages, total, pdf = get_pages(out_path, kinds, False, estimate_only)   # 先以「接續本頁」估算
     n_ch = kinds.count("chapter")
     if main_pages <= 1:
         # 單頁文件不編頁碼；章節分節維持接續本頁，不刻意換頁
         doc2 = Document(out_path)
         set_footers(doc2, kinds, infos, False)
         doc2.save(out_path)
-        _, total, pdf = get_pages(out_path, kinds, False)
+        _, total, pdf = get_pages(out_path, kinds, False, estimate_only)
         page_note = "本文 1 頁：依規範不編頁碼" + ("；單元／章分節為接續本頁，不換頁" if n_ch else "")
     else:
         if n_ch:
             doc2 = Document(out_path)
             set_chapter_break(doc2, kinds, "nextPage")
             doc2.save(out_path)
-            main_pages, total, pdf = get_pages(out_path, kinds, True)
+            main_pages, total, pdf = get_pages(out_path, kinds, True, estimate_only)
         page_note = f"本文 {main_pages} 頁：頁尾置中「第X頁，共Y頁」" + (
             f"；單元／章 {n_ch} 處分節（下一頁），頁碼延續" if n_ch else "")
 
@@ -1174,11 +1224,11 @@ def main(extract_json, labels_json, out_path):
             f.write("- 無\n")
         for loc, msg in report:
             f.write(f"- {loc}：{msg}\n")
-    print(json.dumps({"docx": out_path, "report": rp, "pdf_preview": pdf, "pages": total,
+    return {"docx": out_path, "report": rp, "pdf_preview": pdf, "pages": total,
                       "main_pages": main_pages, "degraded": "；".join(DEGRADED) or None,
                       "word_comments": comments_ok,
-                      "issues": len(report)}, ensure_ascii=False))
+                      "issues": len(report)}
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4])
+    print(json.dumps(main(*sys.argv[1:4]), ensure_ascii=False))

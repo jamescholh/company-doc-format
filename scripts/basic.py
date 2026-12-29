@@ -1,0 +1,191 @@
+"""套用隨附的第二版 Word 樣式。只使用 Python 標準函式庫，限文字與簡單表格。"""
+import io
+import re
+from pathlib import Path
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile, ZIP_DEFLATED
+
+if __package__:
+    from . import build as fmt, extract
+else:
+    import build as fmt
+    import extract
+
+TEMPLATE = Path(__file__).resolve().parent.parent / "範本" / "公司文件樣式範本-第二版.docx"
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+ET.register_namespace("w", W[1:-1])
+ET.register_namespace("r", R[1:-1])
+
+
+def element(parent, name, **attrs):
+    return ET.SubElement(parent, W + name, {W + k: str(v) for k, v in attrs.items()})
+
+
+def read_xml(data):
+    with ZipFile(io.BytesIO(data)) as z:
+        if sum(i.file_size for i in z.infolist()) > 96 * 1024 * 1024:
+            raise ValueError("解壓後超過 96 MiB，請分卷處理。")
+        xml = z.read("word/document.xml")
+        if b"<!DOCTYPE" in xml.upper():
+            raise ValueError("不支援含 DTD 的文件。")
+        body = ET.fromstring(xml).find(W + "body")
+        if body is None or any(el.tag not in (W+"p", W+"tbl", W+"sectPr") for el in body):
+            raise ValueError("文件包含無法保留的區塊。請改交一般 Word 段落或純文字。")
+        tags = {el.tag.rsplit("}", 1)[-1] for el in body.iter()}
+        unsupported = tags.intersection({"sdt", "del", "ins", "oMath", "oMathPara", "txbxContent",
+                                         "footnoteReference", "endnoteReference", "object", "chart",
+                                         "pict", "altChunk", "instrText", "fldSimple", "moveFrom", "moveTo"})
+        if unsupported:
+            raise ValueError("含修訂、欄位或無法保留的物件，未重建檔案。請改用副本或只檢查。")
+        for name in z.namelist():
+            if re.match(r"word/(header|footer)\d+\.xml$", name):
+                if name.startswith("word/header") and any(t.text for t in ET.fromstring(z.read(name)).iter(W + "t")):
+                    raise ValueError("含自訂頁首文字，請先另存移除頁首的副本或只檢查。")
+        return body, tags
+
+
+def inspect(body, tags):
+    if tags.intersection({"drawing", "br", "hyperlink", "commentReference", "vMerge",
+                          "hMerge", "gridSpan", "sym", "cr", "noBreakHyphen", "softHyphen"}):
+        raise ValueError("基本模式不處理圖片、換行物件、連結、註解、合併儲存格或特殊符號。請用已有 python-docx 的工作階段。")
+    blocks = []
+    pi = ti = 0
+    styles = {"chapter": "chapter", "unit": "unit", "section": "section", "docdate": "date",
+              **{f"lvl{i}": f"h{i}" for i in range(1, 6)}}
+    for el in body:
+        if el.tag == W + "p":
+            text = fmt.para_text(el)
+            style = el.find(W + "pPr/" + W + "pStyle")
+            sid = style.get(W + "val", "") if style is not None else ""
+            guess = styles.get(sid, extract.guess_level(text))
+            auto = sid in styles and guess != "date"
+            if el.find(".//" + W + "numPr") is not None or sid.lower().startswith("list"):
+                auto = True
+                if guess == "body":
+                    guess = "auto-numbered?"
+            blocks.append(dict(kind="p", i=pi, text=text, style=sid, guess=guess, auto_num=auto))
+            pi += 1
+        elif el.tag == W + "tbl":
+            rows = []
+            for row in el.findall(W+"tr"):
+                values = []
+                for cell in row.findall(W+"tc"):
+                    if cell.find(W+"tbl") is not None:
+                        raise ValueError("基本模式不支援巢狀表格。")
+                    values.append([fmt.para_text(p) for p in cell.findall(W+"p")] or [""])
+                rows.append(values)
+            if not rows or not rows[0] or any(len(r) != len(rows[0]) for r in rows):
+                raise ValueError("基本模式只支援規則的矩形表格。")
+            preview = [" | ".join(" ".join(c) for c in r) for r in rows[:3]]
+            blocks.append(dict(kind="table", t=ti, rows=len(rows), cols=len(rows[0]),
+                               preview=preview, cells=rows))
+            ti += 1
+    return {"source_docx": None, "blocks": blocks}
+
+
+def paragraph(parent, style, text):
+    p = element(parent, "p")
+    element(element(p, "pPr"), "pStyle", val=style)
+    r = element(p, "r")
+    for j, value in enumerate(text.split("\t")):
+        if j:
+            element(r, "tab")
+        t = element(r, "t")
+        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        t.text = value
+
+
+def table(parent, block, headers):
+    tbl = element(parent, "tbl")
+    pr = element(tbl, "tblPr")
+    element(pr, "tblStyle", val="TableGrid")
+    element(pr, "tblW", w=9638, type="dxa")
+    element(pr, "tblLayout", type="fixed")
+    grid = element(tbl, "tblGrid")
+    width = 9638 // block["cols"]
+    for _ in range(block["cols"]):
+        element(grid, "gridCol", w=width)
+    for j, row in enumerate(block["cells"]):
+        tr = element(tbl, "tr")
+        head = j < headers
+        trpr = element(tr, "trPr")
+        element(trpr, "cantSplit")
+        if head:
+            element(trpr, "tblHeader")
+        for cell in row:
+            tc = element(tr, "tc")
+            props = element(tc, "tcPr")
+            element(props, "tcW", w=width, type="dxa")
+            if head:
+                element(props, "shd", val="clear", fill=fmt.TABLE_HEADER_FILL)
+            element(props, "vAlign", val="center")
+            for text in cell:
+                paragraph(tc, "tblhead" if head else "tblbody", text)
+
+
+def generate(ex, lb, out_path):
+    if lb["attachments"]:
+        raise ValueError("基本模式不能編排附件獨立頁碼，請改用已有 python-docx 的工作階段。")
+    roles = {p["i"]: p["role"] for p in lb["paragraphs"]}
+    headers = {t["t"]: t["header_rows"] for t in lb["tables"]}
+    level = 1
+    ordered = []
+    with ZipFile(TEMPLATE) as z:
+        files = {k: z.read(k) for k in z.namelist()}
+    body = ET.fromstring(files["word/document.xml"]).find(W+"body")
+    # 第一節持有頁尾關聯，末節常以連結到前一節繼承。
+    last_section = next(body.iter(W+"sectPr"))
+    body.clear()
+    for b in ex["blocks"]:
+        if b["kind"] == "table":
+            table(body, b, headers[b["t"]])
+            continue
+        i, text = b["i"], b["text"]
+        if not text.strip():
+            continue
+        role = roles[i]
+        ordered.append((i, role, text))
+        if role in fmt.STRUCT:
+            level = 1
+            style = role
+            text = fmt.STRUCT_RE[role].sub("", text, count=1)
+        elif role.startswith("h"):
+            level = int(role[1])
+            style = f"lvl{level}"
+            for pat in fmt.ANY_PREFIX:
+                if pat.match(text):
+                    text = pat.sub("", text, count=1)
+                    break
+        else:
+            style = {"group": "doctitle", "title": "doctitle", "date": "docdate",
+                     "flag": "body5"}.get(role, f"body{level}")
+        paragraph(body, style, text)
+    pages = fmt.estimate_main_pages(None, ["main"], False, body=body)
+    if pages == 1:
+        for ref in last_section.findall(W+"footerReference"):
+            last_section.remove(ref)
+    body.append(last_section)
+    # 使用範本原有根節點，保留 mc:Ignorable 參照的命名空間宣告。
+    prefix = files["word/document.xml"].split(b"<w:body>", 1)[0]
+    if not prefix.endswith(b">") or b"<w:body>" not in files["word/document.xml"]:
+        raise ValueError("Word 範本結構已變更，請使用隨附的第二版。")
+    files["word/document.xml"] = prefix + ET.tostring(body, encoding="utf-8") + b"</w:document>"
+    fmt.report.clear()
+    fmt.comments.clear()
+    fmt.run_checks(lb["doc_type"], ordered, {})
+    with ZipFile(out_path, "x", compression=ZIP_DEFLATED) as output:
+        for k, data in files.items():
+            output.writestr(k, data)
+    report = Path(out_path).with_name(Path(out_path).stem + "_檢查報告.md")
+    with report.open("x", encoding="utf-8") as f:
+        f.write("# 基本模式排版檢查\n\n")
+        f.write(f"使用第二版樣式。粗估 {pages} 頁，請在 Word 核對分頁與頁碼。\n\n")
+        f.write("僅保留純文字與簡單等寬表格。自動編號從一開始，未分章換頁，不保留原有局部字型、頁首頁尾或註解。未產生 PDF。\n\n")
+        f.write("## 需確認的項目\n\n")
+        for loc, msg in fmt.report:
+            f.write(f"- {loc}　{msg}\n")
+        if not fmt.report:
+            f.write("- 內建檢查沒有標出其他問題。\n")
+    return dict(report=str(report), docx=str(out_path), main_pages=pages,
+                word_comments=False, issues=len(fmt.report), pdf_preview=None)
