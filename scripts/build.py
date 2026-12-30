@@ -765,6 +765,12 @@ def soffice_available():
         return False
 
 
+def can_count_pages():
+    """有 LibreOffice 和 PDF 讀取套件，可以實際轉檔算頁數。"""
+    from importlib.util import find_spec
+    return soffice_available() and any(find_spec(n) for n in ("pypdf", "PyPDF2"))
+
+
 def _wchars(text):
     """估算文字寬度（字元）：全形 1、半形 0.5。"""
     return sum(0.5 if ord(c) < 128 else 1 for c in text)
@@ -827,7 +833,7 @@ def get_pages(path, kinds, chapter_newpage, estimate_only=False):
     沒有 LibreOffice、沒有 pypdf／PyPDF2、或轉檔失敗時，改用估算頁數且不中斷，PDF 為 None。"""
     reason = None
     if estimate_only:
-        reason = "雲端模式未啟動 LibreOffice"
+        reason = "已指定只用程式估算"
     elif not soffice_available():
         reason = "這個環境沒有 LibreOffice"
     else:

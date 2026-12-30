@@ -20,7 +20,17 @@ else:
 ROLES = {"group": "集團或單位", "title": "文件名稱", "date": "制定／修訂日期", "body": "內文",
          "unit": "單元", "chapter": "章", "section": "節", "flag": "待判斷", "att_title": "附件標題",
          **{f"h{i}": f"{i} 級標題" for i in range(1, 6)}}
-ATT = re.compile(r"^附件\s*([一二三四五六七八九十百零\d]+)(?:[\s、.．：:]|$)")
+NUM = "[一二三四五六七八九十百零\\d]+"
+ATT = re.compile(rf"^附件\s*({NUM})(?:[\s、.．：:]|$)")
+# 「附件一、二為…」「附件一 所列…」是內文提到附件，不是附件標題
+ATT_MENTION = re.compile(rf"^((附件\s*)?{NUM}\s*([、及與和至到～~]|為|$)|為|係|所列|所示|所附|之)")
+ATT_TITLE_CHARS = 40       # 附件標題（不含編號）超過這個字數就當內文
+# 整段去掉日期和下列字詞後沒有剩下文字，才當成制定／修訂日期
+DATE_WORDS = re.compile(r"制定|訂定|修訂|修正|發布|公布|更新|核定|施行|實施|生效|日期|最新|中華民國|民國|西元|"
+                        rf"第\s*{NUM}\s*[次版]|[日版\s、，,；;：:／/|｜()（）.．]")
+DATE_START = re.compile(r"^(中華民國|民國|西元)?\s*\d{2,4}\s*[/年.\-]")
+HEADING_CHARS = 20         # 沒有編號、不超過這個字數的短句，才檢查是否像標題
+CONFIRM = "需確認，"
 LIMIT = 24
 
 
@@ -54,16 +64,73 @@ def doc_type(title):
     return None
 
 
-def guess(b, n):
+def is_date_line(text):
+    return bool(fmt.DATE_RE.search(text)) and not DATE_WORDS.sub("", fmt.DATE_RE.sub("", text))
+
+
+def att_number(text):
+    """像附件標題時回傳附件編號，內文提到附件或不相關時回傳 None。"""
+    m = ATT.match(text)
+    if not m:
+        return None
+    rest = text[m.end():].strip()
+    if len(rest) > ATT_TITLE_CHARS or rest.endswith(tuple("。；，;,！？!?")) or ATT_MENTION.match(rest):
+        return None
+    return fmt.cn2int(m[1])
+
+
+def attachment_starts(blocks, changes):
+    """找出附件真正的起點，回傳 ({段落索引: 附件編號}, {段落索引: 改當內文的原因})。
+    同一編號出現多次（例如文末先列附件清單）時，取後面有內容的最後一個，其餘當內文。"""
+    content = [b for b in blocks if b["kind"] == "table" or b["text"].strip() or b.get("has_image")]
+    found = {}
+    for b in content:
+        if b["kind"] != "p" or b["guess"] == "date":
+            continue
+        fix = changes.get(f'P{b["i"]+1}')
+        text = b["text"].strip()
+        m = ATT.match(text) if fix == "att_title" else None
+        no = fmt.cn2int(m[1]) if m else att_number(text)
+        if fix == "att_title" or (fix is None and no):
+            found[b["i"]] = (no, fix is not None)
+    filled = {b["i"] for b, after in zip(content, content[1:])
+              if b["kind"] == "p" and b["i"] in found and not (after["kind"] == "p" and after["i"] in found)}
+    starts, rejected = {}, {}
+    fixed = {no for no, by_user in found.values() if by_user and no}
+    for i, (no, by_user) in found.items():
+        same = [j for j, (k, user) in found.items() if k == no and not user]
+        best = max([j for j in same if j in filled] or same, default=None)
+        if by_user:
+            starts[i] = no
+        elif no in fixed or i != best:
+            rejected[i] = "附件編號重複，可能是附件清單，暫作內文"
+        elif not filled:
+            rejected[i] = "後面沒有附件內容，可能是附件清單，暫作內文"
+        else:
+            starts[i] = no
+    return starts, rejected
+
+
+def heading_like(text, after):
+    """沒有編號的短句，後面接著內文、編號或表格時，可能是標題。"""
+    if (after is None or not 2 <= len(text) <= HEADING_CHARS or not re.search("[\u4e00-\u9fff]", text)
+            or text.endswith(tuple("。；，、;,.！？!?…")) or re.search("[：:]", text.rstrip("：: "))
+            or text.rstrip("：: ").endswith(("如下", "如次", "例如"))):
+        return False
+    if after["kind"] == "table":
+        return True
+    follow = after["text"].strip()
+    return follow.endswith("。") or len(follow) > HEADING_CHARS or after["guess"] in {
+        *fmt.STRUCT, "h1", "h2", "h3", "h4", "h5", "deeper", "auto-numbered?"}
+
+
+def guess(b, n, after=None):
     text = b["text"].strip()
     g = b["guess"]
     if not text:
         return "body", "圖片或空白"
-    if g == "date" or (fmt.DATE_RE.search(text) and
-            re.match(r"^((制定|修訂|修正|發布|更新)(日期)?[：: ]*|中華民國|民國)?\d{2,4}\s*[/年.\-]", text)):
-        return "date", "日期候選"
-    if ATT.match(text):
-        return "att_title", "請核對附件起點"
+    if g == "date" or is_date_line(text):
+        return "date", "日期候選" if n <= 4 or after is None else CONFIRM + "日期不在文件開頭或結尾"
     if g in fmt.STRUCT or g in {"h1", "h2", "h3", "h4", "h5"}:
         return g, "原樣式／自動編號" if b.get("auto_num") else "依編號，請核對層級"
     if g in ("deeper", "auto-numbered?") or b.get("auto_num"):
@@ -74,16 +141,23 @@ def guess(b, n):
         return "group", "依位置推測，請確認"
     if n == 2 and len(text) <= 60:
         return "title", "依位置推測，請確認"
-    if b.get("bold") or b.get("align") == "center" or (b.get("style") or "").lower().startswith("heading"):
-        return "body", "可能是未編號標題"
-    return "body", ""
+    marked = b.get("bold") or b.get("align") == "center" or (b.get("style") or "").lower().startswith("heading")
+    if heading_like(text, after) or (marked and len(text) <= ATT_TITLE_CHARS):
+        return "body", CONFIRM + "可能是未編號標題，暫作內文"
+    if ATT.match(text):
+        return "body", CONFIRM + "開頭提到附件，暫作內文"
+    if fmt.DATE_RE.search(text) and DATE_START.match(text) and len(text) <= ATT_TITLE_CHARS:
+        return "body", CONFIRM + "開頭是日期，暫作內文"
+    return "body", "含粗體或置中" if marked else ""
 
 
 def plan(ex, changes):
     labels = dict(paragraphs=[], tables=[], attachments=[], doc_type=None)
     rows, used = [], set()
     n, counters = 0, [0]*6
-    for b in ex["blocks"]:
+    starts, rejected = attachment_starts(ex["blocks"], changes)
+    blocks = ex["blocks"]
+    for at, b in enumerate(blocks):
         if b["kind"] == "table":
             key = f'T{b["t"]+1}'
             heads = int(changes.get(key, 1))
@@ -97,7 +171,12 @@ def plan(ex, changes):
         key = f"P{i+1}"
         if text:
             n += 1
-        role, reason = guess(b, n)
+        after = next((x for x in blocks[at+1:] if x["kind"] == "table" or x["text"].strip()), None)
+        role, reason = guess(b, n, after)
+        if i in starts:
+            role = "att_title"
+        elif i in rejected:
+            role, reason = "body", CONFIRM + rejected[i]
         if key in changes:
             role, reason = changes[key], "已修正"
             if role not in ROLES or not text:
@@ -106,12 +185,11 @@ def plan(ex, changes):
         if role == "title" and not labels["doc_type"]:
             labels["doc_type"] = doc_type(text)
         if role == "att_title":
-            m = ATT.match(text)
-            no = fmt.cn2int(m[1]) if m else len(labels["attachments"]) + 1
+            no = starts.get(i) or len(labels["attachments"]) + 1
             if no < 1 or no in [a["no"] for a in labels["attachments"]]:
                 raise ValueError(key + " 附件編號有誤或重複，請檢查來源或修正段落角色。")
             labels["attachments"].append(dict(start_i=i, no=no))
-            reason = f"附件 {no} 起點"
+            reason = ("已修正，" if key in changes else CONFIRM) + f"附件 {no} 起點，會另起一節並獨立編頁碼"
         if role in fmt.STRUCT or role == "att_title":
             counters = [0]*6
         if role.startswith("h"):
@@ -132,11 +210,15 @@ def plan(ex, changes):
         raise ValueError("沒有可排版的文字或表格。")
     if not changes.keys() <= used:
         raise ValueError("有找不到的段號或表號。")
-    rows.sort(key=lambda r: not ("需確認" in r[3] or r[2] == "待判斷"))
+    rows.sort(key=lambda r: not needs_confirm(r))
     return labels, rows
 
 
-def notes_for(ex, lb, tags):
+def needs_confirm(row):
+    return "需確認" in row[3] or row[2] == "待判斷"
+
+
+def notes_for(ex, lb, tags, count_pages=False):
     result = []
     if fmt.Document is None:
         result.append("基本模式只保留文字及簡單等寬表格，取消局部格式，編號自一開始，不做分章換頁或 Word 註解。")
@@ -150,7 +232,9 @@ def notes_for(ex, lb, tags):
         result.append("橫向頁面會改成直向。")
     if not lb["doc_type"]:
         result.append("文件類型未判定，略過類別用語檢查。")
-    result.append("不連網、不安裝套件。頁數粗估，請用 Word 核對頁碼與換頁。")
+    result.append("不連網、不安裝套件。" + (
+        "頁數由 LibreOffice 轉檔計算，並附 PDF 預覽。Word 可能差 1 頁，請核對頁碼與換頁。" if count_pages
+        else "頁數粗估，請用 Word 核對頁碼與換頁。"))
     return result
 
 
@@ -221,15 +305,17 @@ def verify(data, ex, lb):
             raise ValueError("去除手打編號後的段落文字不一致，未交付排版檔。")
 
 
-def run(source, folder, confirm=None, fixes=None, page=1):
-    """未傳 confirm 只產生判定表。傳入已確認版本碼才產生文件。"""
+def run(source, folder, confirm=None, fixes=None, page=1, estimate=False):
+    """未傳 confirm 只產生判定表。傳入已確認版本碼才產生文件。
+    有 LibreOffice 和 pypdf 時實際轉檔算頁數並附 PDF 預覽，estimate=True 則一律用估算。"""
     source, folder = Path(source), Path(folder)
     if source.stat().st_size > 48*1024*1024:
         raise ValueError("檔案超過 48 MiB，請分卷處理。")
     data = source.read_bytes()
     ex, tags = read_source(source, data)
     lb, rows = plan(ex, fixes or {})
-    notes = notes_for(ex, lb, tags)
+    count_pages = bool(fmt.Document) and not estimate and fmt.can_count_pages()
+    notes = notes_for(ex, lb, tags, count_pages)
     engine = "python-docx" if fmt.Document else "標準庫＋Word 範本"
     if fmt.Document is None and lb["attachments"]:
         notes.append("此文件含附件，基本模式只產生判定表。編排獨立頁碼需要已有 python-docx 的環境。")
@@ -249,22 +335,32 @@ def run(source, folder, confirm=None, fixes=None, page=1):
             raise ValueError("頁次超出範圍。")
         return dict(engine=engine, review=str(review), token=token, doc_type=lb["doc_type"],
                     paragraphs=len(lb["paragraphs"]), tables=len(lb["tables"]), notes=notes,
-                    review_rows=len(rows), check_issues=len(fmt.report), page=page,
+                    review_rows=len(rows), need_confirm=sum(map(needs_confirm, rows)),
+                    check_issues=len(fmt.report), page=page, pages=max(1, (len(rows)+LIMIT-1)//LIMIT),
                     rows=[[r[0], r[2], r[3]] for r in rows[(page-1)*LIMIT:page*LIMIT]])
     target = folder / (source.stem + "_排版.docx")
     report = folder / (target.stem + "_檢查報告.md")
-    if any(p.is_symlink() or p.exists() for p in (target, report)):
+    preview = folder / (target.stem + "_預覽.pdf")
+    if any(p.is_symlink() or p.exists() for p in (target, report, preview)):
         raise ValueError("排版文件或報告已存在，請另選輸出資料夾。")
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         dest = str(Path(tmp)/target.name)
-        result = (fmt.generate(ex, lb, dest, estimate_only=True) if fmt.Document
-                  else basic.generate(ex, lb, dest))
+        system_tmp, tempfile.tempdir = tempfile.tempdir, tmp   # 轉檔的暫存 PDF 也放這裡，結束時一起刪除
+        try:
+            result = (fmt.generate(ex, lb, dest, estimate_only=not count_pages) if fmt.Document
+                      else basic.generate(ex, lb, dest))
+        finally:
+            tempfile.tempdir = system_tmp
         output = Path(dest).read_bytes()
+        pdf = Path(result["pdf_preview"]).read_bytes() if result["pdf_preview"] else None
         verify(output, ex, lb)
         summary = Path(result["report"]).read_bytes()
         write_new(target, output)
         write_new(report, summary)
-    result.update(docx=str(target), report=str(report), engine=engine, verified=True)
+        if pdf:
+            write_new(preview, pdf)
+    result.update(docx=str(target), report=str(report), engine=engine, verified=True,
+                  pdf_preview=str(preview) if pdf else None)
     return result
 
 
@@ -275,6 +371,7 @@ def cli():
     p.add_argument("--confirm")
     p.add_argument("--fix", action="append", default=[], metavar="P4=h2")
     p.add_argument("--page", type=int, default=1)
+    p.add_argument("--estimate", action="store_true", help="不啟動 LibreOffice，頁數一律用估算")
     args = p.parse_args()
     fixes = {}
     for v in args.fix:
@@ -283,7 +380,8 @@ def cli():
             p.error("修正格式有誤或重複。")
         fixes[k] = r
     try:
-        print(json.dumps(run(args.source, args.folder, args.confirm, fixes, args.page), ensure_ascii=False))
+        print(json.dumps(run(args.source, args.folder, args.confirm, fixes, args.page, args.estimate),
+                         ensure_ascii=False))
     except (OSError, ValueError, BadZipFile, ET.ParseError, KeyError) as e:
         sys.exit(f"未完成，請核對文件與執行環境。{e}")
 

@@ -14,6 +14,8 @@ else:
 TEMPLATE = Path(__file__).resolve().parent.parent / "範本" / "公司文件樣式範本-第二版.docx"
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+# 段落之間的定位標記，本身沒有內容，重建時略過
+MARKERS = {W + n for n in ("bookmarkStart", "bookmarkEnd", "proofErr", "commentRangeStart", "commentRangeEnd")}
 ET.register_namespace("w", W[1:-1])
 ET.register_namespace("r", R[1:-1])
 
@@ -30,6 +32,8 @@ def read_xml(data):
         if b"<!DOCTYPE" in xml.upper():
             raise ValueError("不支援含 DTD 的文件。")
         body = ET.fromstring(xml).find(W + "body")
+        for el in [e for e in (body if body is not None else ()) if e.tag in MARKERS]:
+            body.remove(el)
         if body is None or any(el.tag not in (W+"p", W+"tbl", W+"sectPr") for el in body):
             raise ValueError("文件包含無法保留的區塊。請改交一般 Word 段落或純文字。")
         tags = {el.tag.rsplit("}", 1)[-1] for el in body.iter()}
