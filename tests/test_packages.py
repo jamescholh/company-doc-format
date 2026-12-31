@@ -65,3 +65,39 @@ class PackageTests(unittest.TestCase):
             self.assertTrue((skill/"old.md").is_file())
             self.assertIn("old.md", log.getvalue())
             self.assertTrue((skill/"company.json").is_file())
+
+
+class ReportToolTests(unittest.TestCase):
+    """回報用的程式只能輸出統計，不能帶出原文。"""
+
+    def setUp(self):
+        from scripts import cloud
+        area = tempfile.TemporaryDirectory()
+        self.addCleanup(area.cleanup)
+        self.root = Path(area.name)
+        self.src = self.root/"a.docx"
+        self.src.write_bytes(cloud.basic.text_docx("機密集團\n機密規範\n2026/3/4\n壹、機密目的\n機密內文說明。\n適用機密\n一、機密項目"))
+        self.cloud = cloud
+
+    def output(self, module, *args):
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            module.main(*map(str, args))
+        log.getvalue().encode("cp950")          # Windows 主控台要能顯示
+        return log.getvalue()
+
+    def test_structure(self):
+        from tools import doc_structure
+        text = self.output(doc_structure, self.src, self.root/"o.csv") + (self.root/"o.csv").read_text(encoding="utf-8-sig")
+        self.assertNotIn("機密", text)
+        self.assertIn("P7,段落", text)
+
+    def test_trial_check(self):
+        if self.cloud.fmt.Document is None:
+            self.skipTest("需要 python-docx")
+        from tools import trial_check
+        r = self.cloud.run(self.src, self.root/"out", estimate=True)
+        text = self.output(trial_check, self.src, r["docx"])
+        self.assertNotIn("機密", text)
+        self.assertIn("編號不同的段落： 0", text)
+        self.assertIn("文字不同的段落： 0", text)
