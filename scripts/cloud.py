@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -17,6 +18,11 @@ else:
     import build as fmt
     import extract
 
+VERSION = "2026-12-31"
+HOME = Path(__file__).resolve().parent.parent
+# 技能的全部檔案，各平台都用同一份；company.json 是公司自己的設定，不在內
+FILES = ("SKILL.md", "spec-summary.md", "sample.txt", "scripts/cloud.py", "scripts/basic.py",
+         "scripts/build.py", "scripts/extract.py", "assets/style-template-v2.docx")
 ROLES = {"group": "集團或單位", "title": "文件名稱", "date": "制定／修訂日期", "body": "內文",
          "unit": "單元", "chapter": "章", "section": "節", "flag": "待判斷", "att_title": "附件標題",
          **{f"h{i}": f"{i} 級標題" for i in range(1, 6)}}
@@ -34,15 +40,43 @@ CONFIRM = "需確認，"
 LIMIT = 24
 
 
+def version():
+    """版本日期加內容核對碼。兩份技能的這一行相同，就代表檔案內容相同（不計換行格式與 company.json）。"""
+    total = hashlib.sha256()
+    for name in FILES:
+        data = (HOME/name).read_bytes()
+        if not name.endswith(".docx"):
+            data = data.replace(b"\r\n", b"\n")
+        total.update(name.encode() + hashlib.sha256(data).digest())
+    return f"{VERSION}-{total.hexdigest()[:8]}"
+
+
+def from_doc(data):
+    """舊版 .doc 用本機的 LibreOffice 轉成 .docx，暫存檔用完即刪。"""
+    if not fmt.soffice_available():
+        raise ValueError("這個環境沒有 LibreOffice，不能轉換舊版 .doc。請用 Word 另存為 .docx。")
+    with tempfile.TemporaryDirectory() as tmp:
+        old = Path(tmp)/"source.doc"
+        old.write_bytes(data)
+        try:
+            subprocess.run([fmt.find_soffice(), "--headless", "--convert-to", "docx", "--outdir", tmp, str(old)],
+                           check=True, capture_output=True, timeout=180)
+            return old.with_suffix(".docx").read_bytes()
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("舊版 .doc 轉換失敗。請用 Word 另存為 .docx。") from None
+
+
 def read_source(path, data):
     ext = path.suffix.lower()
+    if ext == ".doc":
+        ext, data = ".docx", from_doc(data)
     if ext in (".txt", ".md"):
         text = data.decode("utf-8-sig")
         if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text):
             raise ValueError("輸入文字含 Word 不支援的控制字元。")
         return {"source_docx": None, "blocks": extract.text_blocks(text)}, set()
     if ext != ".docx":
-        raise ValueError("雲端版接受 .docx 及 UTF-8 純文字。舊版 .doc 請另存為 .docx。")
+        raise ValueError("只接受 .docx、.doc 及 UTF-8 的 .txt、.md。")
     body, tags = basic.read_xml(data)
     if fmt.Document is None:
         ex = basic.inspect(body, tags)
@@ -138,9 +172,11 @@ def guess(b, n, after=None):
     if n < 3 and doc_type(text):
         return "title", "標題結尾"
     if n == 1 and len(text) <= 40:
-        return "group", "依位置推測，請確認"
+        if text == fmt.group_name() or (after and after["kind"] == "p" and doc_type(after["text"].strip())):
+            return "group", "集團名稱相符或下一行是文件名稱"
+        return "group", CONFIRM + "依位置推測"
     if n == 2 and len(text) <= 60:
-        return "title", "依位置推測，請確認"
+        return "title", CONFIRM + "依位置推測"
     marked = b.get("bold") or b.get("align") == "center" or (b.get("style") or "").lower().startswith("heading")
     if heading_like(text, after) or (marked and len(text) <= ATT_TITLE_CHARS):
         return "body", CONFIRM + "可能是未編號標題，暫作內文"
@@ -218,12 +254,31 @@ def needs_confirm(row):
     return "需確認" in row[3] or row[2] == "待判斷"
 
 
+def confirm_reasons(ex, lb, tags, rows):
+    """列出產檔前要先問使用者的原因，空清單代表沒有疑義，可以直接產檔。"""
+    result = []
+    n = sum(map(needs_confirm, rows))
+    if n:
+        result.append(f"{n} 個段落需確認")
+    if lb["tables"]:
+        result.append(f'{len(lb["tables"])} 個表格的標題列數由程式假設')
+    if "commentReference" in tags:
+        result.append("原註解會移除")
+    if "footerText" in tags:
+        result.append("原頁尾有頁碼以外的文字，會被換掉")
+    if ex.get("has_landscape_section"):
+        result.append("橫向頁面會改成直向")
+    if fmt.Document is None:
+        result.append("基本模式會取消部分格式")
+    return result
+
+
 def notes_for(ex, lb, tags, count_pages=False):
     result = []
     if fmt.Document is None:
         result.append("基本模式只保留文字及簡單等寬表格，取消局部格式，編號自一開始，不做分章換頁或 Word 註解。")
-    if "footerReference" in tags:
-        result.append("原頁尾會換成公司頁碼，請確認未含重要文字。")
+    if "footerText" in tags:
+        result.append("原頁尾有頁碼以外的文字，會換成公司頁碼，請先確認。")
     if "hyperlink" in tags:
         result.append("連結將改為文字。")
     if "commentReference" in tags:
@@ -333,7 +388,8 @@ def run(source, folder, confirm=None, fixes=None, page=1, estimate=False):
             write_new(review, content)
         if page < 1 or page > max(1, (len(rows)+LIMIT-1)//LIMIT):
             raise ValueError("頁次超出範圍。")
-        return dict(engine=engine, review=str(review), token=token, doc_type=lb["doc_type"],
+        return dict(version=version(), must_confirm=confirm_reasons(ex, lb, tags, rows),
+                    engine=engine, review=str(review), token=token, doc_type=lb["doc_type"],
                     paragraphs=len(lb["paragraphs"]), tables=len(lb["tables"]), notes=notes,
                     review_rows=len(rows), need_confirm=sum(map(needs_confirm, rows)),
                     check_issues=len(fmt.report), page=page, pages=max(1, (len(rows)+LIMIT-1)//LIMIT),
@@ -359,13 +415,14 @@ def run(source, folder, confirm=None, fixes=None, page=1, estimate=False):
         write_new(report, summary)
         if pdf:
             write_new(preview, pdf)
-    result.update(docx=str(target), report=str(report), engine=engine, verified=True,
+    result.update(version=version(), docx=str(target), report=str(report), engine=engine, verified=True,
                   pdf_preview=str(preview) if pdf else None)
     return result
 
 
 def cli():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--version", action="version", version=version())
     p.add_argument("source")
     p.add_argument("folder")
     p.add_argument("--confirm")

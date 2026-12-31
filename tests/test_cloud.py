@@ -41,6 +41,9 @@ class CloudTests(unittest.TestCase):
         office = mock.patch.object(build, "soffice_available", return_value=False)
         office.start()
         self.addCleanup(office.stop)
+        name = mock.patch.object(build, "group_name", return_value="")   # 測試結果不受本機 company.json 影響
+        name.start()
+        self.addCleanup(name.stop)
 
     def roles(self, text, fixes=None):
         """回傳 ({段號: (判定, 說明)}, 摘要)，未列出的段落就是內文。"""
@@ -130,6 +133,80 @@ class CloudTests(unittest.TestCase):
         old.write_text("Word 97", encoding="utf-8")
         with self.assertRaisesRegex(ValueError,"另存"):
             cloud.run(old,self.out)
+
+    @unittest.skipUnless(HAS_OFFICE, "需要 LibreOffice、python-docx 和 pypdf")
+    def test_legacy_doc_is_converted(self):
+        global ALLOW_OFFICE
+        mock.patch.stopall()
+        src = self.root/"舊檔.docx"
+        doc = build.Document()
+        for line in BASE.splitlines():
+            doc.add_paragraph(line)
+        doc.save(src)
+        ALLOW_OFFICE = True
+        try:
+            cloud.subprocess.run([build.find_soffice(), "--headless", "--convert-to", "doc", "--outdir", str(self.root), str(src)],
+                                 check=True, capture_output=True, timeout=180)
+            old = self.root/"舊檔.doc"
+            r = cloud.run(old, self.out, estimate=True)
+            res = cloud.run(old, self.out, r["token"], estimate=True)
+        finally:
+            ALLOW_OFFICE = False
+        self.assertEqual(r["doc_type"], "規範類")
+        self.assertTrue(res["verified"])
+        self.assertTrue(res["docx"].endswith("舊檔_排版.docx"))
+
+    def test_must_confirm_only_when_unsure(self):
+        def ask(text):
+            self.src.write_text(text, encoding="utf-8")
+            return cloud.run(self.src, self.out)["must_confirm"]
+        basic_only = [] if build.Document else ["基本模式會取消部分格式"]
+        self.assertEqual(ask(BASE), basic_only)
+        self.assertIn("1 個段落需確認", ask(BASE + "適用範圍\n本公司全體同仁。"))
+        # 只靠位置猜的集團名稱與文件名稱要先問
+        self.assertIn("2 個段落需確認", ask("各位同仁\n年終聚餐\n2026/12/5\n壹、時間\n一、週五晚上"))
+        self.assertIn("1 個表格的標題列數由程式假設", cloud.run(basic.TEMPLATE, self.out)["must_confirm"])
+
+    def test_footer_text(self):
+        """只有頁碼的頁尾不用問，有其他文字才先確認。"""
+        w = 'xmlns:w="%s"' % W[1:-1]
+        for text, asks in (("第1頁，共3頁", False), ("附件1-2", False), ("Page 1 of 3", False), ("機密文件 第1頁", True)):
+            src = self.root/"footer.docx"
+            with ZipFile(basic.TEMPLATE) as z, ZipFile(src, "w") as out:
+                for key in z.namelist():
+                    blob = z.read(key)
+                    if key.startswith("word/footer"):
+                        blob = f"<w:ftr {w}><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:ftr>".encode()
+                    out.writestr(key, blob)
+            got = cloud.run(src, self.out)["must_confirm"]
+            self.assertEqual(any("頁尾" in g for g in got), asks, text)
+
+    def test_company_file(self):
+        mock.patch.stopall()
+        with mock.patch.object(build, "COMPANY_FILE", str(self.root/"company.json")):
+            self.assertEqual(build.group_name(), "")
+            (self.root/"company.json").write_text('{"group_name": "範例事業集團"}', encoding="utf-8-sig")
+            self.assertEqual(build.group_name(), "範例事業集團")
+            self.src.write_text(BASE.replace("範例事業集團", "範例集團"), encoding="utf-8")
+            with mock.patch.object(build, "soffice_available", return_value=False):
+                r = cloud.run(self.src, self.out)
+            self.assertIn("應為「範例事業集團」", Path(r["review"]).read_text(encoding="utf-8"))
+            (self.root/"company.json").write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "company.json"):
+                build.group_name()
+
+    def test_version(self):
+        got = cloud.version()
+        self.assertRegex(got, r"^\d{4}-\d\d-\d\d-[0-9a-f]{8}$")
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in cloud.FILES:
+                (Path(tmp)/name).parent.mkdir(parents=True, exist_ok=True)
+                data = (cloud.HOME/name).read_bytes()
+                (Path(tmp)/name).write_bytes(data if name.endswith(".docx") else data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+            with mock.patch.object(cloud, "HOME", Path(tmp)):
+                self.assertEqual(cloud.version(), got)
+                (Path(tmp)/"SKILL.md").write_bytes(b"changed")
+                self.assertNotEqual(cloud.version(), got)
 
     def test_attachments(self):
         self.src.write_text(BASE+"附件一　核對表\n已確認", encoding="utf-8")

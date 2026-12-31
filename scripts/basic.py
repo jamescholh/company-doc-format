@@ -11,11 +11,12 @@ else:
     import build as fmt
     import extract
 
-TEMPLATE = Path(__file__).resolve().parent.parent / "範本" / "公司文件樣式範本-第二版.docx"
+TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "style-template-v2.docx"
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 # 段落之間的定位標記，本身沒有內容，重建時略過
 MARKERS = {W + n for n in ("bookmarkStart", "bookmarkEnd", "proofErr", "commentRangeStart", "commentRangeEnd")}
+PAGE_WORDS = re.compile(r"[第共頁附件\d\s/／,，、.:：\-－–—()（）]|page|of", re.I)   # 頁尾只有這些字詞時，視為單純的頁碼
 ET.register_namespace("w", W[1:-1])
 ET.register_namespace("r", R[1:-1])
 
@@ -44,8 +45,11 @@ def read_xml(data):
             raise ValueError("含修訂、欄位或無法保留的物件，未重建檔案。請改用副本或只檢查。")
         for name in z.namelist():
             if re.match(r"word/(header|footer)\d+\.xml$", name):
-                if name.startswith("word/header") and any(t.text for t in ET.fromstring(z.read(name)).iter(W + "t")):
+                text = "".join(t.text or "" for t in ET.fromstring(z.read(name)).iter(W + "t"))
+                if name.startswith("word/header") and text:
                     raise ValueError("含自訂頁首文字，請先另存移除頁首的副本或只檢查。")
+                if name.startswith("word/footer") and PAGE_WORDS.sub("", text):
+                    tags.add("footerText")
         return body, tags
 
 

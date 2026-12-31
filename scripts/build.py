@@ -31,7 +31,7 @@ TABLE_WIDTH_CM = 17.0
 TABLE_HEADER_FILL = "E7E6E6"
 DATE_ALIGN = "right"     # 制定日期對齊：left/center/right（Excel 未規定，預設靠右）
 DROP_EMPTY = True        # 刪除空白段落（間距改由段後 0.5 行處理）
-GROUP_NAME_REGULATION = ""  # 規範類文件第一行應有的集團全名；留空則不檢查集團名稱
+COMPANY_FILE = "company.json"   # 公司專用設定，放在技能根目錄，不提交到公開儲存庫；沒有這個檔就不檢查集團名稱
 COMMENT_AUTHOR = "排版檢查"
 SOFFICE_PATH = ""          # LibreOffice 的 soffice 完整路徑；留空則自動尋找
 # 各級：(編號格式, 編號文字, 凸排 cm, 左縮排 cm)  — 一律用公分；左縮排為編號起點，折行對齊在 左縮排 + 凸排
@@ -102,6 +102,21 @@ def find_soffice():
         if c and os.path.exists(c):
             return c
     raise SystemExit("找不到 LibreOffice（soffice）。請先安裝 LibreOffice，或在程式開頭的 SOFFICE_PATH 填入 soffice 的完整路徑。")
+
+
+def group_name():
+    """規範類文件第一行應有的集團全名，取自 company.json 的 group_name；沒有設定時回傳空字串。"""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), COMPANY_FILE)
+    if not os.path.isfile(path):
+        return ""
+    with open(path, encoding="utf-8-sig") as f:
+        try:
+            name = json.load(f)["group_name"]
+        except (ValueError, KeyError, TypeError):
+            name = None
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(COMPANY_FILE + ' 格式有誤，應為 {"group_name": "集團全名"}。')
+    return name.strip()
 
 
 def cm2tw(cm):
@@ -637,9 +652,10 @@ def run_checks(doc_type, ordered, flags_by_i):
     if not titles:
         note(first_i, "缺少表單／規範名稱（應在第二行）")
     if doc_type == "規範類":
+        full_name = group_name()
         for i, t in groups:
-            if GROUP_NAME_REGULATION and t.strip() != GROUP_NAME_REGULATION:
-                note(i, f"規範類的集團名稱應為「{GROUP_NAME_REGULATION}」，目前為「{t.strip()}」")
+            if full_name and t.strip() != full_name:
+                note(i, f"規範類的集團名稱應為「{full_name}」，目前為「{t.strip()}」")
         for i, t in titles:
             main, sub = re.split(r"[－\-—–]", t, maxsplit=1) if re.search(r"[－\-—–]", t) else (t, None)
             if not main.strip().endswith("規範"):

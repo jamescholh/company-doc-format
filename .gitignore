@@ -1,0 +1,4 @@
+# 公司專用設定與含公司設定的安裝包，不提交到公開儲存庫
+company.json
+*.skill
+__pycache__/
