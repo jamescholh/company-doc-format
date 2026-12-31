@@ -10,7 +10,7 @@ from unittest import mock
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from scripts import cloud, basic, build
+from scripts import cloud, basic, build, track
 from scripts.basic import W
 
 BASE = "範例事業集團\n文件管理規範－第二版\n2026年03月4日\n壹、目的\n內文不可出現在摘要裡。\n一、檢查\n"
@@ -48,78 +48,88 @@ class CloudTests(unittest.TestCase):
     def roles(self, text, fixes=None):
         """回傳 ({段號: (判定, 說明)}, 摘要)，未列出的段落就是內文。"""
         self.src.write_text(text, encoding="utf-8")
-        r = cloud.run(self.src, self.out, fixes=fixes)
-        return {k: (role, why) for k, role, why in r["rows"]}, r
+        self.count = getattr(self, "count", 0) + 1
+        r = cloud.run(self.src, self.root/f"check{self.count}", fixes=fixes, check=True)
+        table = Path(r["report"]).read_text(encoding="utf-8").split("|---|---|---|---|\n")[1]
+        rows = [[c.replace("\\", "") for c in line.strip("|").split("|")] for line in table.splitlines()]
+        return {k: (role, why) for k, _, role, why in rows}, r
 
-    def run_both(self, src, fixes=None):
+    def make(self, src, fixes=None):
+        """排版一次。原檔不變，並回傳接受所有修訂後的 Word 檔，供檢查成品。"""
         original = src.read_bytes()
         r = cloud.run(src, self.out, fixes=fixes)
-        self.assertFalse(list(self.out.glob("*.docx")))
-        self.assertTrue(Path(r["review"]).is_file())
-        res = cloud.run(src, self.out, r["token"], fixes)
-        self.assertTrue(res["verified"])
+        self.assertTrue(r["verified"])
         self.assertEqual(original, src.read_bytes())
-        self.assertTrue(Path(res["report"]).is_file())
-        self.assertIsNone(res["pdf_preview"])
-        self.assertFalse(list(self.out.glob("*.json")))
-        return r, res
+        self.assertTrue(Path(r["report"]).is_file())
+        self.assertIsNone(r["pdf_preview"])
+        self.assertEqual(len(list(self.out.iterdir())), 2)
+        return r, dict(docx=self.settled(r["docx"], True))
+
+    def settled(self, path, accept):
+        files = track.unpack(Path(path).read_bytes())
+        out = self.root/f"{'accept' if accept else 'reject'}.docx"
+        with ZipFile(out, "w") as z:
+            for name, blob in files.items():
+                if re.match(r"word/(document|styles|footer\d+)\.xml$", name):
+                    root, ns = track.parse(blob)
+                    blob = track.dump(track.settle(root, accept), ns)
+                z.writestr(name, blob)
+        return out
 
     def xml(self, result, part="word/document.xml"):
         with ZipFile(result["docx"]) as z:
             return ET.fromstring(z.read(part))
 
     def test_text_and_date(self):
-        r, res = self.run_both(self.src)
-        self.assertEqual((r["doc_type"], r["paragraphs"], res["issues"]), ("規範類", 6, 1))
+        r, res = self.make(self.src)
+        self.assertEqual((r["doc_type"], r["paragraphs"], r["issues"]), ("規範類", 6, 1))
         self.assertNotIn("範例事業", json.dumps(r, ensure_ascii=False))
         self.assertNotIn("目的", json.dumps(r, ensure_ascii=False))
-        self.assertNotIn("內文不可", Path(r["review"]).read_text(encoding="utf-8"))
-        self.assertIn("目的", Path(r["review"]).read_text(encoding="utf-8"))
+        self.assertNotIn("內文不可", Path(r["report"]).read_text(encoding="utf-8"))
+        self.assertIn("目的", Path(r["report"]).read_text(encoding="utf-8"))
         body = self.xml(res)
-        # 原引擎會保留空白頁尾，僅檢查單頁不顯示頁碼。
+        # 單頁不顯示頁碼
         if body.find(".//"+W+"footerReference") is not None:
             footer = self.xml(res, "word/footer1.xml")
             self.assertEqual(list(footer.iter(W+"instrText")), [])
             self.assertEqual(list(footer.iter(W+"t")), [])
         self.assertEqual([e.get(W+"val") for e in body.iter(W+"pStyle")],
                          ["doctitle", "doctitle", "docdate", "lvl1", "body1", "lvl2"])
-        if build.Document:
-            self.assertTrue(build.Document(res["docx"]).paragraphs[4].text.startswith("內文不可"))
+        self.assertEqual([build.para_text(p) for p in body.iter(W+"p")][3:], ["目的", "內文不可出現在摘要裡。", "檢查"])
 
-    def test_company_template(self):
-        r, res = self.run_both(basic.TEMPLATE, {"T1": "2"})
-        self.assertEqual((r["paragraphs"],r["tables"]),(28,1))
+    def test_company_template_is_already_formatted(self):
+        """已經照規範排好的文件再排一次，不應該出現任何修訂。"""
+        r, res = self.make(basic.TEMPLATE)
+        self.assertEqual((r["paragraphs"], r["tables"], r["need_confirm"]), (28, 1, 0))
+        for name, blob in track.unpack(Path(r["docx"]).read_bytes()).items():
+            if name.endswith(".xml"):
+                self.assertIsNone(re.search(rb"<w:(\w+Change|ins|del) ", blob), name)
+        self.assertNotIn("表格內文", json.dumps(r, ensure_ascii=False))
+
+    def test_table_header_rows(self):
+        _, res = self.make(basic.TEMPLATE, {"T1": "2"})
         xml = self.xml(res)
-        self.assertEqual(len(list(xml.iter(W+"tblHeader"))),2)
+        self.assertEqual(len(list(xml.iter(W+"tblHeader"))), 2)
         self.assertIsNotNone(xml.find(".//"+W+"footerReference"))
-        self.assertFalse(any("表格內文" in str(t) for t in r["rows"]))
         self.assertIn("lvl5", [e.get(W+"val") for e in xml.iter(W+"pStyle")])
 
     def test_100_items(self):
         self.src.write_text(BASE+"".join(f"{i}. 檢查\n" for i in range(1,101)), encoding="utf-8")
-        r,res = self.run_both(self.src)
-        self.assertEqual(len(r["rows"]),24)
+        _, res = self.make(self.src)
         self.assertEqual(len(list(self.xml(res).iter(W+"p"))),106)
         self.assertEqual(build.int2label(4,100),"100.")
         self.assertEqual(build.int2label(2,100),"一百、")
-        self.assertTrue(cloud.run(self.src, self.out, page=2)["rows"])
-
-    def test_stale_input(self):
-        r = cloud.run(self.src,self.out)
-        self.src.write_text(BASE+"額外一行", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError,"變更"):
-            cloud.run(self.src,self.out,r["token"])
-        self.assertFalse(list(self.out.glob("*.docx")))
 
     def test_fix_and_no_overwrite(self):
-        r = cloud.run(self.src,self.out)
-        f = {"P6":"h3"}
-        with self.assertRaisesRegex(ValueError,"變更"):
-            cloud.run(self.src,self.out,r["token"],f)
-        r,res = self.run_both(self.src,f)
+        _, res = self.make(self.src, {"P6": "h3"})
         self.assertIn("lvl3", [e.get(W+"val") for e in self.xml(res).iter(W+"pStyle")])
         with self.assertRaisesRegex(ValueError,"已存在"):
-            cloud.run(self.src,self.out,r["token"],f)
+            cloud.run(self.src, self.out)
+
+    def test_check_only(self):
+        r = cloud.run(self.src, self.out, check=True)
+        self.assertIsNone(r["docx"])
+        self.assertEqual([p.suffix for p in self.out.iterdir()], [".md"])
 
     def test_reject_bad_fixes(self):
         for key, role in [("P0","title"), ("P4","skip"), ("P3","h7"), ("T2","1")]:
@@ -128,11 +138,103 @@ class CloudTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cloud.run(basic.TEMPLATE,self.out,fixes={"T1":"99"})
 
-    def test_legacy(self):
-        old = self.root/"old.doc"
-        old.write_text("Word 97", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError,"另存"):
-            cloud.run(old,self.out)
+    # ---- 追蹤修訂 ----
+
+    def test_revisions_can_be_rejected(self):
+        """全部拒絕會回到原稿的文字與格式，全部接受等於排版結果。"""
+        r, res = self.make(self.src)
+        tracked = track.unpack(Path(r["docx"]).read_bytes())["word/document.xml"].decode()
+        self.assertRegex(tracked, "<w:delText [^>]*>壹、</w:delText>")
+        self.assertIn(f'w:author="{track.AUTHOR}"', tracked)
+        rejected = self.xml(dict(docx=self.settled(r["docx"], False)))
+        self.assertEqual([build.para_text(p) for p in rejected.iter(W+"p")], BASE.splitlines())
+        self.assertEqual(list(rejected.iter(W+"pStyle")), [])
+        accepted = ET.tostring(self.xml(res), encoding="unicode")
+        for tag in ("Change ", "<w:ins ", "<w:del "):
+            self.assertNotIn(tag, accepted)
+
+    def test_check_blocks_wrong_result(self):
+        """修訂檔和原稿或排版結果對不起來時不交付。"""
+        source = basic.text_docx(BASE)
+        with self.assertRaisesRegex(ValueError, "接受修訂後"):
+            track.check(source, source, basic.text_docx(BASE + "多一段"))
+        with self.assertRaisesRegex(ValueError, "拒絕修訂後"):
+            track.check(source, basic.text_docx(BASE + "多一段"), basic.text_docx(BASE + "多一段"))
+
+    def test_existing_revisions_are_refused(self):
+        r = cloud.run(self.src, self.out)
+        with self.assertRaisesRegex(ValueError, "已有追蹤修訂"):
+            cloud.run(r["docx"], self.root/"again")
+
+    def test_empty_paragraphs_and_leading_spaces(self):
+        self.src.write_text(BASE.replace("內文不可", "　　內文不可") + "\n\n結尾。\n\n", encoding="utf-8")
+        _, res = self.make(self.src)
+        texts = [build.para_text(p) for p in self.xml(res).iter(W+"p")]
+        self.assertEqual(texts[4:], ["內文不可出現在摘要裡。", "檢查", "結尾。", ""])
+
+    def test_tab_stops_are_not_text(self):
+        files = track.unpack(basic.text_docx(BASE))
+        files["word/document.xml"] = files["word/document.xml"].replace(
+            b"<w:p><w:r><w:t xml:space=\"preserve\">" + "一、檢查".encode(),
+            b'<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="1701"/><w:tab w:val="left" w:pos="3402"/></w:tabs></w:pPr>'
+            b"<w:r><w:t xml:space=\"preserve\">" + "一、檢查".encode())
+        self.assertIn(b"w:tabs", files["word/document.xml"])
+        src = self.root/"tabs.docx"
+        with ZipFile(src, "w") as z:
+            for name, blob in files.items():
+                z.writestr(name, blob)
+        _, res = self.make(src)
+        self.assertEqual(build.para_text(list(self.xml(res).iter(W+"p"))[-1]), "檢查")
+
+    def test_comments_and_same_name_styles(self):
+        """拿不準的地方標成註解。原檔的內文樣式改成規範格式，並附上原設定。"""
+        self.src.write_text(BASE + "適用範圍\n本公司全體同仁。", encoding="utf-8")
+        r, _ = self.make(self.src)
+        files = track.unpack(Path(r["docx"]).read_bytes())
+        self.assertIn("可能是未編號標題", files["word/comments.xml"].decode())
+        self.assertIn(b"commentReference", files["word/document.xml"])
+        self.assertEqual(r["need_confirm"], 1)
+
+    @unittest.skipUnless(build.Document, "需要 python-docx")
+    def test_rich_source(self):
+        """圖片以外的常見內容：頁碼控制項、首頁不同、橫向分節、註解、超連結、相鄰表格。"""
+        from docx import Document
+        from docx.enum.section import WD_ORIENT, WD_SECTION
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+        doc = Document()
+        for line in BASE.splitlines():
+            doc.add_paragraph(line)
+        doc.add_comment(doc.paragraphs[4].runs, text="原註解", author="甲", initials="甲")
+        link = doc.part.relate_to("https://example.com", track.REL + "hyperlink", is_external=True)
+        p = doc.add_paragraph("詳見")
+        p._p.append(parse_xml(f'<w:hyperlink {nsdecls("w", "r")} r:id="{link}"><w:r><w:t>網站</w:t></w:r></w:hyperlink>'))
+        for _ in range(2):
+            doc.add_table(2, 2).cell(0, 0).text = "標題"
+            doc.add_paragraph("")
+        doc.add_section(WD_SECTION.NEW_PAGE).orientation = WD_ORIENT.LANDSCAPE
+        for _ in range(60):
+            doc.add_paragraph("各單位應確實遵守本規範之規定辦理。")
+        first = doc.sections[0]
+        first.different_first_page_header_footer = True
+        first.footer.is_linked_to_previous = False
+        first.footer._element.insert(0, parse_xml(
+            f'<w:sdt {nsdecls("w")}><w:sdtContent><w:p><w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+            f'</w:p></w:sdtContent></w:sdt>'))
+        src = self.root/"rich.docx"
+        doc.save(src)
+        r, res = self.make(src)
+        body = self.xml(res).find(W+"body")
+        self.assertEqual(len(list(body.iter(W+"hyperlink"))), 1)
+        self.assertIn("原註解", track.unpack(Path(r["docx"]).read_bytes())["word/comments.xml"].decode())
+        order = [c.tag[len(W):] for c in body]
+        at = order.index("tbl")
+        self.assertEqual(order[at:at+3], ["tbl", "p", "tbl"])
+        sizes = {(s.find(W+"pgSz").get(W+"w"), s.find(W+"pgSz").get(W+"orient")) for s in body.iter(W+"sectPr")}
+        self.assertEqual(sizes, {("11906", None)})
+        self.assertEqual(track.footer_code(self.xml(res, "word/footer1.xml").iter(W+"p")), "第{PAGE}頁，共{NUMPAGES}頁")
+        rejected = self.xml(dict(docx=self.settled(r["docx"], False)), "word/footer1.xml")
+        self.assertEqual(track.footer_code(rejected.iter(W+"p")), "{PAGE}")
 
     @unittest.skipUnless(HAS_OFFICE, "需要 LibreOffice、python-docx 和 pypdf")
     def test_legacy_doc_is_converted(self):
@@ -147,30 +249,22 @@ class CloudTests(unittest.TestCase):
         try:
             cloud.subprocess.run([build.find_soffice(), "--headless", "--convert-to", "doc", "--outdir", str(self.root), str(src)],
                                  check=True, capture_output=True, timeout=180)
-            old = self.root/"舊檔.doc"
-            r = cloud.run(old, self.out, estimate=True)
-            res = cloud.run(old, self.out, r["token"], estimate=True)
+            res = cloud.run(self.root/"舊檔.doc", self.out, estimate=True)
         finally:
             ALLOW_OFFICE = False
-        self.assertEqual(r["doc_type"], "規範類")
+        self.assertEqual(res["doc_type"], "規範類")
         self.assertTrue(res["verified"])
         self.assertTrue(res["docx"].endswith("舊檔_排版.docx"))
 
-    def test_must_confirm_only_when_unsure(self):
-        def ask(text):
-            self.src.write_text(text, encoding="utf-8")
-            return cloud.run(self.src, self.out)["must_confirm"]
-        basic_only = [] if build.Document else ["基本模式會取消部分格式"]
-        self.assertEqual(ask(BASE), basic_only)
-        self.assertIn("1 個段落需確認", ask(BASE + "適用範圍\n本公司全體同仁。"))
-        # 只靠位置猜的集團名稱與文件名稱要先問
-        self.assertIn("2 個段落需確認", ask("各位同仁\n年終聚餐\n2026/12/5\n壹、時間\n一、週五晚上"))
-        self.assertIn("1 個表格的標題列數由程式假設", cloud.run(basic.TEMPLATE, self.out)["must_confirm"])
+    def test_position_guess_is_flagged(self):
+        """只靠位置猜的集團名稱與文件名稱要標出來，有依據的不用。"""
+        self.assertEqual(self.roles(BASE)[1]["need_confirm"], 0)
+        self.assertEqual(self.roles("各位同仁\n年終聚餐\n2026/12/5\n壹、時間\n一、週五晚上")[1]["need_confirm"], 2)
 
     def test_footer_text(self):
-        """只有頁碼的頁尾不用問，有其他文字才先確認。"""
+        """只有頁碼的頁尾不用提醒，有其他文字才提醒。"""
         w = 'xmlns:w="%s"' % W[1:-1]
-        for text, asks in (("第1頁，共3頁", False), ("附件1-2", False), ("Page 1 of 3", False), ("機密文件 第1頁", True)):
+        for n, (text, asks) in enumerate((("第1頁，共3頁", False), ("附件1-2", False), ("Page 1 of 3", False), ("機密文件 第1頁", True))):
             src = self.root/"footer.docx"
             with ZipFile(basic.TEMPLATE) as z, ZipFile(src, "w") as out:
                 for key in z.namelist():
@@ -178,8 +272,8 @@ class CloudTests(unittest.TestCase):
                     if key.startswith("word/footer"):
                         blob = f"<w:ftr {w}><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:ftr>".encode()
                     out.writestr(key, blob)
-            got = cloud.run(src, self.out)["must_confirm"]
-            self.assertEqual(any("頁尾" in g for g in got), asks, text)
+            got = cloud.run(src, self.root/f"footer{n}")["notes"]
+            self.assertEqual(any("頁尾有頁碼以外" in g for g in got), asks, text)
 
     def test_company_file(self):
         mock.patch.stopall()
@@ -189,8 +283,8 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(build.group_name(), "範例事業集團")
             self.src.write_text(BASE.replace("範例事業集團", "範例集團"), encoding="utf-8")
             with mock.patch.object(build, "soffice_available", return_value=False):
-                r = cloud.run(self.src, self.out)
-            self.assertIn("應為「範例事業集團」", Path(r["review"]).read_text(encoding="utf-8"))
+                r = cloud.run(self.src, self.out, check=True)
+            self.assertIn("應為「範例事業集團」", Path(r["report"]).read_text(encoding="utf-8"))
             (self.root/"company.json").write_text("{}", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "company.json"):
                 build.group_name()
@@ -211,12 +305,11 @@ class CloudTests(unittest.TestCase):
     def test_attachments(self):
         self.src.write_text(BASE+"附件一　核對表\n已確認", encoding="utf-8")
         if build.Document:
-            _,res = self.run_both(self.src)
+            _,res = self.make(self.src)
             self.assertEqual(len(list(self.xml(res).iter(W+"sectPr"))),2)
         else:
-            r=cloud.run(self.src,self.out)
             with self.assertRaisesRegex(ValueError,"附件"):
-                cloud.run(self.src,self.out,r["token"])
+                cloud.run(self.src,self.out)
             self.assertFalse(list(self.out.glob("*.docx")))
 
     def test_body_starting_with_date(self):
@@ -249,12 +342,8 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(rows[key], ("內文", "需確認，可能是未編號標題，暫作內文"))
         self.assertNotIn("P8", rows)
         self.assertNotIn("P9", rows)
+        self.assertEqual({r[0] for r in r["rows"]} & {"P4", "P6"}, {"P4", "P6"})
         self.assertGreaterEqual(r["need_confirm"], 2)
-
-    def test_confirm_items_come_first(self):
-        rows, r = self.roles(BASE + "".join(f"{i}. 檢查\n" for i in range(1, 41)) + "適用範圍\n本公司全體同仁。")
-        self.assertIn("P47", rows)
-        self.assertEqual((r["page"], r["pages"]), (1, 2))
 
     def test_bookmarks_between_paragraphs(self):
         src = self.root/"bookmark.docx"
@@ -265,12 +354,12 @@ class CloudTests(unittest.TestCase):
                     blob = blob.replace(b"<w:body>", b'<w:body><w:bookmarkStart w:id="0" w:name="_GoBack"/>'
                                                      b'<w:bookmarkEnd w:id="0"/><w:proofErr w:type="spellStart"/>', 1)
                 out.writestr(key, blob)
-        r, _ = self.run_both(src)
+        r, _ = self.make(src)
         self.assertEqual((r["paragraphs"], r["tables"]), (28, 1))
 
     def test_theme_fonts_follow_spec(self):
         """主題字型也要是規範字型，之後在 Word 編輯時才不會變回新細明體。"""
-        _, r = self.run_both(self.src)
+        r, _ = self.make(self.src)
         with ZipFile(r["docx"]) as z:
             theme, settings = z.read("word/theme/theme1.xml").decode(), z.read("word/settings.xml").decode()
         ET.fromstring(theme)
@@ -297,7 +386,7 @@ class CloudTests(unittest.TestCase):
                 if key == "word/document.xml":
                     blob = re.sub(rb"<w:tbl>.*?</w:tbl>", xml, blob, count=1, flags=re.S)
                 out.writestr(key, blob)
-        _, r = self.run_both(src)
+        _, r = self.make(src)
         with ZipFile(r["docx"]) as z:
             text, styles = z.read("word/document.xml").decode(), z.read("word/styles.xml").decode()
         table = re.search(r"<w:tbl>.*?</w:tbl>", text, re.S)[0]
@@ -328,7 +417,7 @@ class CloudTests(unittest.TestCase):
         run.font.size = Pt(10)
         src = self.root/"wrapped.docx"
         doc.save(src)
-        _, r = self.run_both(src)
+        _, r = self.make(src)
         table = Document(r["docx"]).tables[0]._tbl
         self.assertEqual(table.xpath(".//w:sz"), [])
         self.assertEqual({p.xpath("string(w:pPr/w:pStyle/@w:val)") for p in table.xpath(".//w:p")}, {"tblhead", "tblbody"})
@@ -340,16 +429,14 @@ class CloudTests(unittest.TestCase):
         self.src.write_text(BASE + "各單位應確實遵守。\n"*80, encoding="utf-8")
         ALLOW_OFFICE = True
         try:
-            r = cloud.run(self.src, self.out)
-            res = cloud.run(self.src, self.out, r["token"])
+            res = cloud.run(self.src, self.out)
         finally:
             ALLOW_OFFICE = False
         self.assertIsNone(res["degraded"])
         self.assertGreater(res["main_pages"], 1)
         self.assertTrue(Path(res["pdf_preview"]).read_bytes().startswith(b"%PDF"))
-        self.assertEqual(len(list(self.out.iterdir())), 4)
-        est = cloud.run(self.src, self.root/"est", estimate=True)
-        res = cloud.run(self.src, self.root/"est", est["token"], estimate=True)
+        self.assertEqual(len(list(self.out.iterdir())), 3)
+        res = cloud.run(self.src, self.root/"est", estimate=True)
         self.assertIsNone(res["pdf_preview"])
 
     def test_unsupported(self):
@@ -365,11 +452,11 @@ class CloudTests(unittest.TestCase):
 
     def test_no_written_fulltext(self):
         self.src.write_text(BASE+"不可輸出的識別碼\n"*501, encoding="utf-8")
-        r = cloud.run(self.src,self.out)
-        self.assertEqual((r["paragraphs"],r["review_rows"]),(507,5))
+        r = cloud.run(self.src,self.out,check=True)
+        self.assertEqual(r["paragraphs"],507)
         self.assertNotIn("不可輸出",json.dumps(r,ensure_ascii=False))
         self.assertEqual(len(list(self.out.iterdir())),1)
-        self.assertNotIn("不可輸出",Path(r["review"]).read_text(encoding="utf-8"))
+        self.assertNotIn("不可輸出",Path(r["report"]).read_text(encoding="utf-8"))
 
     def test_reject_missing_tables(self):
         data=io.BytesIO(basic.TEMPLATE.read_bytes())

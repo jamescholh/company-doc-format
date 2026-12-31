@@ -1,4 +1,4 @@
-"""免安裝的雲端入口。可從終端執行，或由 Python 工作階段直接呼叫 run()。"""
+"""排版入口。可從終端執行，或由 Python 工作階段直接呼叫 run()。輸出帶追蹤修訂的 Word 檔與檢查報告。"""
 import argparse
 import hashlib
 import io
@@ -12,17 +12,18 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile, BadZipFile
 
 if __package__:
-    from . import basic, build as fmt, extract
+    from . import basic, build as fmt, extract, track
 else:
     import basic
     import build as fmt
     import extract
+    import track
 
 VERSION = "2026-12-31"
 HOME = Path(__file__).resolve().parent.parent
 # 技能的全部檔案，各平台都用同一份；company.json 是公司自己的設定，不在內
 FILES = ("SKILL.md", "spec-summary.md", "sample.txt", "scripts/cloud.py", "scripts/basic.py",
-         "scripts/build.py", "scripts/extract.py", "assets/style-template-v2.docx")
+         "scripts/build.py", "scripts/extract.py", "scripts/track.py", "assets/style-template-v2.docx")
 ROLES = {"group": "集團或單位", "title": "文件名稱", "date": "制定／修訂日期", "body": "內文",
          "unit": "單元", "chapter": "章", "section": "節", "flag": "待判斷", "att_title": "附件標題",
          **{f"h{i}": f"{i} 級標題" for i in range(1, 6)}}
@@ -67,26 +68,25 @@ def from_doc(data):
 
 
 def read_source(path, data):
+    """回傳 (段落清單, 用到的 Word 標記, .docx 內容)。.doc 和純文字先轉成 .docx。"""
     ext = path.suffix.lower()
     if ext == ".doc":
-        ext, data = ".docx", from_doc(data)
-    if ext in (".txt", ".md"):
+        data = from_doc(data)
+    elif ext in (".txt", ".md"):
         text = data.decode("utf-8-sig")
         if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text):
             raise ValueError("輸入文字含 Word 不支援的控制字元。")
-        return {"source_docx": None, "blocks": extract.text_blocks(text)}, set()
-    if ext != ".docx":
+        data = basic.text_docx(text)
+    elif ext != ".docx":
         raise ValueError("只接受 .docx、.doc 及 UTF-8 的 .txt、.md。")
     body, tags = basic.read_xml(data)
     if fmt.Document is None:
         ex = basic.inspect(body, tags)
-        ex["original_tables"] = table_text(body)
-        return ex, tags
-    src = fmt.Document(io.BytesIO(data))
-    ex = extract.inspect_docx(src, io.BytesIO(data))
+    else:
+        ex = extract.inspect_docx(fmt.Document(io.BytesIO(data)), io.BytesIO(data))
+        ex["original_images"] = sum(1 for _ in body.iter(basic.W+"drawing"))
     ex["original_tables"] = table_text(body)
-    ex["original_images"] = sum(1 for _ in body.iter(basic.W+"drawing"))
-    return ex, tags
+    return ex, tags, data
 
 
 def doc_type(title):
@@ -233,12 +233,12 @@ def plan(ex, changes):
             counters[level] += 1
             counters[level+1:] = [0]*(5-level)
             expected = fmt.int2label(level, counters[level])
-            if not text.startswith(expected) or b.get("auto_num"):
+            if b.get("style") not in extract.STYLE_ROLES and (b.get("auto_num") or not text.startswith(expected)):
                 reason = "需確認，自動編號預計為 " + expected
         if b.get("auto_num") and role not in fmt.STRUCT and not role.startswith("h"):
             reason = "需確認，原自動編號會消失，請指定為標題或確認只留內文"
-        if role in fmt.STRUCT:
-            reason = "需確認，依單元／章／節重編"
+        if role in fmt.STRUCT and b.get("style") not in extract.STYLE_ROLES:
+            reason = "依單元／章／節重新編號"
         if role != "body" or (reason and text):
             rows.append([key, text[:15], ROLES[role], reason])
         labels["paragraphs"].append(dict(i=i, role=role))
@@ -254,63 +254,51 @@ def needs_confirm(row):
     return "需確認" in row[3] or row[2] == "待判斷"
 
 
-def confirm_reasons(ex, lb, tags, rows):
-    """列出產檔前要先問使用者的原因，空清單代表沒有疑義，可以直接產檔。"""
-    result = []
-    n = sum(map(needs_confirm, rows))
-    if n:
-        result.append(f"{n} 個段落需確認")
-    if lb["tables"]:
-        result.append(f'{len(lb["tables"])} 個表格的標題列數由程式假設')
-    if "commentReference" in tags:
-        result.append("原註解會移除")
-    if "footerText" in tags:
-        result.append("原頁尾有頁碼以外的文字，會被換掉")
-    if ex.get("has_landscape_section"):
-        result.append("橫向頁面會改成直向")
-    if fmt.Document is None:
-        result.append("基本模式會取消部分格式")
-    return result
-
-
 def notes_for(ex, lb, tags, count_pages=False):
     result = []
     if fmt.Document is None:
-        result.append("基本模式只保留文字及簡單等寬表格，取消局部格式，編號自一開始，不做分章換頁或 Word 註解。")
+        result.append("基本模式：表格改為等寬，編號自一開始，不做分章換頁。")
     if "footerText" in tags:
-        result.append("原頁尾有頁碼以外的文字，會換成公司頁碼，請先確認。")
-    if "hyperlink" in tags:
-        result.append("連結將改為文字。")
-    if "commentReference" in tags:
-        result.append("原註解會移除，請先確認。")
+        result.append("原頁尾有頁碼以外的文字，已用修訂換成公司頁碼。")
+    if "evenAndOdd" in tags:
+        result.append("奇偶頁不同的頁尾已改成相同，這項設定不能用修訂還原。")
     if ex.get("has_landscape_section"):
-        result.append("橫向頁面會改成直向。")
+        result.append("橫向頁面已用修訂改成直向。")
+    if lb["tables"]:
+        result.append(f'{len(lb["tables"])} 個表格的標題列數由程式假設為 1 列，請核對。')
     if not lb["doc_type"]:
         result.append("文件類型未判定，略過類別用語檢查。")
-    result.append("不連網、不安裝套件。" + (
-        "頁數由 LibreOffice 轉檔計算，並附 PDF 預覽。Word 可能差 1 頁，請核對頁碼與換頁。" if count_pages
-        else "頁數粗估，請用 Word 核對頁碼與換頁。"))
+    result.append("頁數由 LibreOffice 轉檔計算，並附 PDF 預覽。Word 可能差 1 頁，請核對頁碼與換頁。" if count_pages
+                  else "頁數粗估，請用 Word 核對頁碼與換頁。")
     return result
 
 
-def markdown(rows, notes, lb, token, ex):
+def doubt_comments(blocks, rows):
+    """拿不準的判定標成 Word 註解。標題編號的問題已由檢查規則另外標示，不重複。"""
+    kinds = {ROLES[r] for r in ("body", "date", "group", "title", "att_title")}
+    return [(int(key[1:]) - 1, f"程式判定為「{role}」，請確認：" + reason.replace(CONFIRM, ""))
+            for key, _, role, reason in rows if key[0] == "P" and role in kinds and CONFIRM in reason]
+
+
+def judgement(rows):
+    """段落判定表，附在檢查報告後面。"""
     def escape(s):
         return re.sub(r"([\\|`*\[\]<>_!])", r"\\\1", " ".join(s.split()))
-    lines = ["# 公司文件段落判定", "", f"版本 {token}　{lb['doc_type'] or '未判定類別'}",
-             "", *["- " + s for s in notes], "",
-             "P 表示原始段落（含空白），T 表示表格，均從 1 起算。未列段落按內文處理，空白段落會刪除。",
-             "", "|編號|開頭節錄|判定|依據及待確認事項|", "|---|---|---|---|"]
-    lines.extend("|" + "|".join(map(escape, row)) + "|" for row in rows)
+    return "\n".join(["", "## 段落判定", "",
+                      "P 是原稿的段落編號（含空白段落），T 是表格編號，都從 1 起算。沒列出的段落按內文處理，空白段落刪除。", "",
+                      "|編號|開頭節錄|判定|依據|", "|---|---|---|---|",
+                      *("|" + "|".join(map(escape, row)) + "|" for row in rows)]) + "\n"
+
+
+def check_only(ex, lb):
+    """只檢查標題、日期與層級，不排版。"""
     role_map = {p["i"]: p["role"] for p in lb["paragraphs"]}
-    ordered = [(b["i"], role_map[b["i"]], b["text"]) for b in ex["blocks"]
-               if b["kind"] == "p" and b["text"].strip()]
     fmt.report.clear()
     fmt.comments.clear()
-    fmt.run_checks(lb["doc_type"], ordered, {})
-    lines.extend(["", "## 初步檢查", "", "依上表檢查標題、日期與層級，不含原檔字型、縮排與實際頁數。", ""])
-    lines.extend("- " + escape(loc + "　" + msg) for loc, msg in fmt.report)
-    if not fmt.report:
-        lines.append("- 以上項目未發現問題。")
+    fmt.run_checks(lb["doc_type"], [(b["i"], role_map[b["i"]], b["text"]) for b in ex["blocks"]
+                                    if b["kind"] == "p" and b["text"].strip()], {})
+    lines = ["# 段落檢查報告", "", f"文件類型：{lb['doc_type'] or '未判定'}。只檢查標題、日期與層級，不含原檔字型、縮排與實際頁數。", ""]
+    lines += [f"- {loc}：{msg}" for loc, msg in fmt.report] or ["- 無"]
     return "\n".join(lines) + "\n"
 
 
@@ -360,45 +348,31 @@ def verify(data, ex, lb):
             raise ValueError("去除手打編號後的段落文字不一致，未交付排版檔。")
 
 
-def run(source, folder, confirm=None, fixes=None, page=1, estimate=False):
-    """未傳 confirm 只產生判定表。傳入已確認版本碼才產生文件。
+def run(source, folder, fixes=None, check=False, estimate=False):
+    """判定段落、排版，輸出帶追蹤修訂的 Word 檔與檢查報告。check=True 只輸出檢查報告。
     有 LibreOffice 和 pypdf 時實際轉檔算頁數並附 PDF 預覽，estimate=True 則一律用估算。"""
     source, folder = Path(source), Path(folder)
     if source.stat().st_size > 48*1024*1024:
         raise ValueError("檔案超過 48 MiB，請分卷處理。")
-    data = source.read_bytes()
-    ex, tags = read_source(source, data)
+    ex, tags, data = read_source(source, source.read_bytes())
     lb, rows = plan(ex, fixes or {})
-    count_pages = bool(fmt.Document) and not estimate and fmt.can_count_pages()
-    notes = notes_for(ex, lb, tags, count_pages)
-    engine = "python-docx" if fmt.Document else "標準庫＋Word 範本"
-    if fmt.Document is None and lb["attachments"]:
-        notes.append("此文件含附件，基本模式只產生判定表。編排獨立頁碼需要已有 python-docx 的環境。")
-    stable = json.dumps([lb, engine, notes, rows], ensure_ascii=False, sort_keys=True).encode()
-    token = hashlib.sha256(data + stable).hexdigest()[:16]
-    if confirm is not None and confirm != token:
-        raise ValueError("原檔、判定或執行模式已變更，須重新預覽及確認。")
+    if fmt.Document is None and lb["attachments"] and not check:
+        raise ValueError("此文件含附件，獨立頁碼需要已有 python-docx 的環境。可以只檢查，或換到支援的平台。")
+    count_pages = bool(fmt.Document) and not estimate and not check and fmt.can_count_pages()
+    doubts = [r for r in rows if needs_confirm(r)]
+    info = dict(version=version(), engine="python-docx" if fmt.Document else "標準庫＋Word 範本",
+                doc_type=lb["doc_type"], paragraphs=len(lb["paragraphs"]), tables=len(lb["tables"]),
+                need_confirm=len(doubts), rows=[[r[0], r[2], r[3]] for r in doubts[:LIMIT]],
+                notes=[] if check else notes_for(ex, lb, tags, count_pages))
     folder.mkdir(exist_ok=True, parents=True)
-    if confirm is None:
-        review = folder / f"review-{token}.md"
-        content = markdown(rows, notes, lb, token, ex).encode("utf-8")
-        if review.is_symlink():
-            raise ValueError("請更換輸出資料夾。")
-        if not review.exists() or review.read_bytes() != content:
-            write_new(review, content)
-        if page < 1 or page > max(1, (len(rows)+LIMIT-1)//LIMIT):
-            raise ValueError("頁次超出範圍。")
-        return dict(version=version(), must_confirm=confirm_reasons(ex, lb, tags, rows),
-                    engine=engine, review=str(review), token=token, doc_type=lb["doc_type"],
-                    paragraphs=len(lb["paragraphs"]), tables=len(lb["tables"]), notes=notes,
-                    review_rows=len(rows), need_confirm=sum(map(needs_confirm, rows)),
-                    check_issues=len(fmt.report), page=page, pages=max(1, (len(rows)+LIMIT-1)//LIMIT),
-                    rows=[[r[0], r[2], r[3]] for r in rows[(page-1)*LIMIT:page*LIMIT]])
     target = folder / (source.stem + "_排版.docx")
     report = folder / (target.stem + "_檢查報告.md")
     preview = folder / (target.stem + "_預覽.pdf")
     if any(p.is_symlink() or p.exists() for p in (target, report, preview)):
         raise ValueError("排版文件或報告已存在，請另選輸出資料夾。")
+    if check:
+        write_new(report, (check_only(ex, lb) + judgement(rows)).encode("utf-8"))
+        return dict(info, docx=None, report=str(report), issues=len(fmt.report))
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         dest = str(Path(tmp)/target.name)
         system_tmp, tempfile.tempdir = tempfile.tempdir, tmp   # 轉檔的暫存 PDF 也放這裡，結束時一起刪除
@@ -407,17 +381,17 @@ def run(source, folder, confirm=None, fixes=None, page=1, estimate=False):
                       else basic.generate(ex, lb, dest))
         finally:
             tempfile.tempdir = system_tmp
-        output = Path(dest).read_bytes()
+        clean = Path(dest).read_bytes()
         pdf = Path(result["pdf_preview"]).read_bytes() if result["pdf_preview"] else None
-        verify(output, ex, lb)
-        summary = Path(result["report"]).read_bytes()
+        verify(clean, ex, lb)
+        output = track.track(data, clean, result.pop("kept"), fmt.comments + doubt_comments(ex["blocks"], rows))
+        summary = Path(result["report"]).read_bytes() + judgement(rows).encode("utf-8")
         write_new(target, output)
         write_new(report, summary)
         if pdf:
             write_new(preview, pdf)
-    result.update(version=version(), docx=str(target), report=str(report), engine=engine, verified=True,
-                  pdf_preview=str(preview) if pdf else None)
-    return result
+    return dict(info, **{k: result.get(k) for k in ("pages", "main_pages", "degraded", "issues")},
+                docx=str(target), report=str(report), pdf_preview=str(preview) if pdf else None, verified=True)
 
 
 def cli():
@@ -425,9 +399,8 @@ def cli():
     p.add_argument("--version", action="version", version=version())
     p.add_argument("source")
     p.add_argument("folder")
-    p.add_argument("--confirm")
-    p.add_argument("--fix", action="append", default=[], metavar="P4=h2")
-    p.add_argument("--page", type=int, default=1)
+    p.add_argument("--fix", action="append", default=[], metavar="P4=h2", help="指定段落或表格的判定")
+    p.add_argument("--check", action="store_true", help="只檢查，不排版")
     p.add_argument("--estimate", action="store_true", help="不啟動 LibreOffice，頁數一律用估算")
     args = p.parse_args()
     fixes = {}
@@ -437,8 +410,7 @@ def cli():
             p.error("修正格式有誤或重複。")
         fixes[k] = r
     try:
-        print(json.dumps(run(args.source, args.folder, args.confirm, fixes, args.page, args.estimate),
-                         ensure_ascii=False))
+        print(json.dumps(run(args.source, args.folder, fixes, args.check, args.estimate), ensure_ascii=False))
     except (OSError, ValueError, BadZipFile, ET.ParseError, KeyError) as e:
         sys.exit(f"未完成，請核對文件與執行環境。{e}")
 

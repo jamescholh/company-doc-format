@@ -1,24 +1,9 @@
-#!/usr/bin/env python3
-"""
-extract.py — 把來源文件拆成段落清單，附上層級猜測，供 Claude 判斷與給使用者確認。
-
-用法：
-  python3 extract.py <來源檔 .docx/.doc/.txt/.md> <輸出 .json>
-
-輸出 JSON：
-  {"source_docx": "<轉成 docx 後的路徑或 null>",
-   "blocks": [
-     {"kind":"p","i":0,"text":"...","style":"...","align":"center","bold":true,
-      "auto_num":"(自動編號格式,若有)","guess":"h2","has_image":false},
-     {"kind":"table","t":0,"rows":3,"cols":4,"preview":["第一列文字", "第二列文字"]}
-   ]}
-"""
+"""把 .docx 拆成段落清單，附上層級猜測，供 cloud.py 判定。"""
 # ===== 可調整參數 =====
 PREVIEW_CHARS = 120          # 每段預覽字數（JSON 內 text 欄位仍保留全文）
-SOFFICE_PATH = ""          # LibreOffice 的 soffice 完整路徑；留空則自動尋找
 # ======================
 
-import json, os, re, sys, tempfile
+import re
 
 
 def qn(tag):
@@ -38,43 +23,11 @@ LEVEL_PATTERNS = [
 ]
 
 
-def find_soffice():
-    """找 LibreOffice 執行檔：先看 SOFFICE_PATH 參數，再看系統路徑，最後找 Windows／macOS 常見安裝位置。"""
-    import shutil
-    cands = [SOFFICE_PATH] if SOFFICE_PATH else []
-    cands += [shutil.which("soffice"), shutil.which("libreoffice"),
-              r"C:\Program Files\LibreOffice\program\soffice.exe",
-              r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-              "/Applications/LibreOffice.app/Contents/MacOS/soffice"]
-    for c in cands:
-        if c and os.path.exists(c):
-            return c
-    raise SystemExit("找不到 LibreOffice（soffice）。請先安裝 LibreOffice，或在程式開頭的 SOFFICE_PATH 填入 soffice 的完整路徑。")
-
-
 def guess_level(text):
     for name, pat in LEVEL_PATTERNS:
         if pat.match(text):
             return name
     return "body" if text.strip() else "empty"
-
-
-def to_docx(path):
-    ext = os.path.splitext(path)[1].lower()
-    if ext == ".docx":
-        return path
-    if ext == ".doc":
-        import subprocess
-        out = tempfile.mkdtemp()
-        try:
-            soffice = find_soffice()
-        except SystemExit:
-            raise SystemExit("這個環境沒有 LibreOffice，無法轉換 .doc。請先用 Word 開啟後「另存新檔」為 .docx，再交給 AI。")
-        subprocess.run([soffice, "--headless", "--convert-to", "docx", "--outdir", out, path],
-                       check=True, capture_output=True, timeout=180)
-        base = os.path.splitext(os.path.basename(path))[0] + ".docx"
-        return os.path.join(out, base)
-    return None
 
 
 # 公司範本的樣式名稱 → 角色（已排過版的文件再處理時用）
@@ -140,14 +93,9 @@ def para_text(p_el):
     for node in p_el.iter():
         if node.tag == qn("w:t"):
             out.append(node.text or "")
-        elif node.tag == qn("w:tab"):
+        elif node.tag == qn("w:tab") and node.get(qn("w:pos")) is None:   # 有位置的是定位點設定，不是文字
             out.append("\t")
     return "".join(out)
-
-
-def text_blocks(text):
-    return [{"kind": "p", "i": i, "text": line, "guess": guess_level(line)}
-            for i, line in enumerate(text.splitlines())]
 
 
 def inspect_docx(doc, docx_path):
@@ -190,19 +138,3 @@ def inspect_docx(doc, docx_path):
     # 來源有橫向頁面時提示
     landscape = any(s.orientation == 1 for s in doc.sections)
     return {"source_docx": docx_path, "has_landscape_section": landscape, "blocks": blocks}
-
-
-def main(src, dst):
-    docx_path = to_docx(src)
-    if docx_path is None:
-        with open(src, encoding="utf-8-sig") as f:
-            data = {"source_docx": None, "source_text": src, "blocks": text_blocks(f.read())}
-    else:
-        from docx import Document
-        data = inspect_docx(Document(docx_path), docx_path)
-    with open(dst, "x", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-
-
-if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])

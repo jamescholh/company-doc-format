@@ -1,21 +1,14 @@
-#!/usr/bin/env python3
-"""
-build.py — 依段落標註，用公司排版規範重建文件，並產出檢查報告。
+"""依段落判定，用公司排版規範排好文件，並產出檢查報告。由 cloud.py 呼叫，排好的結果再由 track.py 寫成原檔上的追蹤修訂。
 
-用法：
-  python3 build.py <extract 輸出的 .json> <labels .json> <輸出 .docx>
-
-labels.json 格式：
+labels 格式：
 {
   "doc_type": "規範類" | "一般書表" | null,
   "paragraphs": [ {"i": 0, "role": "group"}, {"i": 1, "role": "title"}, ... ],
   "tables": [ {"t": 0, "header_rows": 2} ],
   "attachments": [ {"start_i": 40, "no": 1} ]
 }
-role：group(集團名稱) / title(表單名稱) / att_title(附件標題) / date(制定、修訂日期) / unit(單元) / chapter(章) / section(節) / h1~h5 / body / flag(超過五級等需人工處理) / skip(刪除)
+role：group(集團名稱) / title(表單名稱) / att_title(附件標題) / date(制定、修訂日期) / unit(單元) / chapter(章) / section(節) / h1~h5 / body / flag(超過五級等需人工處理)
 未列出的段落視為 body；空白段落依 DROP_EMPTY 處理。
-
-產出：<輸出>.docx（檢查結果以 Word 註解標在段落旁）與 <輸出>_檢查報告.md
 """
 # ===================== 可調整參數（依 Excel 排版規則） =====================
 FONT_EA = "標楷體"
@@ -71,7 +64,7 @@ SPACING = {
 }
 # ========================================================================
 
-import copy, io, json, os, re, sys, tempfile
+import copy, io, json, os, re, tempfile
 
 try:
     from docx import Document
@@ -341,8 +334,6 @@ def gather_runs(el, out, flags):
         if ch.tag == qn("w:r"):
             out.append(ch)
         elif ch.tag in CONTAINERS:
-            if ch.tag == qn("w:hyperlink"):
-                flags.add("超連結已轉為純文字")
             gather_runs(ch, out, flags)
 
 
@@ -366,8 +357,6 @@ def fix_media(el, src_doc, dst_doc, flags):
                 "w:commentRangeStart", "w:commentRangeEnd"):
         for n in el.findall(".//" + qn(tag)):
             n.getparent().remove(n)
-            flags.add({"w:footnoteReference": "註腳已移除，需手動補回",
-                       "w:endnoteReference": "章節附註已移除，需手動補回"}.get(tag, "原有註解已移除"))
     for blip in el.iter(qn("a:blip")):
         rid = blip.get(qn("r:embed"))
         try:
@@ -508,15 +497,13 @@ def src_num_format(src_doc, p_el):
 
 
 def para_text(el):
+    """段落文字。段落設定裡的定位點也叫 w:tab，但有位置屬性，不算文字。"""
     return "".join((n.text or "") if n.tag == qn("w:t") else "\t" for n in el.iter()
-                   if n.tag in (qn("w:t"), qn("w:tab")))
+                   if n.tag == qn("w:t") or n.tag == qn("w:tab") and n.get(qn("w:pos")) is None)
 
 
-def add_para(doc, style, src_el, src_doc, drop_bold, flags, text=None):
+def add_para(doc, style, src_el, src_doc, drop_bold, flags):
     p = doc.add_paragraph(style=style)
-    if text is not None:
-        p.add_run(text)
-        return p
     runs = []
     gather_runs(src_el, runs, flags)
     for r in runs:
@@ -531,8 +518,6 @@ def unwrap_runs(p, flags):
     wrapped = [c for c in p if c.tag in CONTAINERS]
     while wrapped:
         for c in wrapped:
-            if c.tag == qn("w:hyperlink"):
-                flags.add("超連結已轉為純文字")
             inner = c.find(qn("w:sdtContent")) if c.tag == qn("w:sdt") else c
             for child in list(inner if inner is not None else []):
                 c.addprevious(child)
@@ -1063,14 +1048,6 @@ def int2cn(n):
 
 # ---------------- 主流程 ----------------
 
-def main(extract_json, labels_json, out_path):
-    ex = json.load(open(extract_json, encoding="utf-8"))
-    lb = json.load(open(labels_json, encoding="utf-8"))
-    if Document is None:
-        raise SystemExit("未安裝 python-docx，請改用 scripts/cloud.py。")
-    return generate(ex, lb, out_path)
-
-
 def generate(ex, lb, out_path, *, estimate_only=False):
     """供雲端入口直接傳入記憶體內的擷取結果與標註，無須另存全文。"""
     report.clear()
@@ -1107,14 +1084,9 @@ def generate(ex, lb, out_path, *, estimate_only=False):
         nxt = doc.styles[HS(lv)].element.find(qn("w:next"))
         nxt.set(qn("w:val"), f"body{lv}")
 
-    if ex.get("source_docx"):
-        src = Document(ex["source_docx"])
-        src_elems = [e for e in src.element.body.iterchildren() if e.tag in (qn("w:p"), qn("w:tbl"))]
-    else:
-        src = None
-        src_elems = [("text", b["text"]) for b in ex["blocks"]]
-
-    src_nums = source_numbers(src) if src is not None else {}
+    src = Document(ex["source_docx"])
+    src_elems = [e for e in src.element.body.iterchildren() if e.tag in (qn("w:p"), qn("w:tbl"))]
+    src_nums = source_numbers(src)
     counters = [0] * 6
     cur_level = 1
     ordered, flags_by_i, para_obj, start_elements = [], {}, {}, []
@@ -1123,15 +1095,14 @@ def generate(ex, lb, out_path, *, estimate_only=False):
     struct_list = []                       # [(段號, 角色, 原編號或 None)]
     pi = ti = 0
     for el in src_elems:
-        is_text = isinstance(el, tuple)
-        if is_text or el.tag == qn("w:p"):
+        if el.tag == qn("w:p"):
             i = pi; pi += 1
-            text = el[1] if is_text else para_text(el)
-            has_content = bool(text.strip()) or (not is_text and (el.findall(".//" + qn("w:drawing")) or el.findall(".//" + qn("w:br"))))
+            text = para_text(el)
+            has_content = bool(text.strip() or el.findall(".//" + qn("w:drawing")) or el.findall(".//" + qn("w:br")))
             role = role_of.get(i, "body")
             if role == "skip" or (DROP_EMPTY and not has_content and role == "body"):
                 continue
-            if (CHAPTER_SECTION_BREAK and role == "body" and not is_text and not text.strip()
+            if (CHAPTER_SECTION_BREAK and role == "body" and not text.strip()
                     and not el.findall(".//" + qn("w:drawing")) and el.findall(".//" + qn("w:br"))):
                 dropped_breaks.append(i)   # 只有手動分頁／換行的空段落：改由分節處理
                 continue
@@ -1152,14 +1123,11 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                     m = pat.match(text)
                     if m:
                         break
-                p = add_para(doc, HS(lv), None if is_text else el, src, True, flags,
-                             text=(text[m.end():] if m else text) if is_text else None)
-                if m and not is_text:
-                    strip_prefix(p._p, m.end())
-                if not is_text:
-                    src_fmt = src_num_format(src, el)
-                    if src_fmt is not None and src_fmt != norm_fmt(LEVELS[lv][0], LEVELS[lv][1]):
-                        flags.add(f"原 Word 自動編號字形與{lv}級規範不同，已改為「{int2label(lv, counters[lv])}」，請確認")
+                p = add_para(doc, HS(lv), el, src, True, flags)
+                strip_prefix(p._p, m.end() if m else 0)
+                src_fmt = src_num_format(src, el)
+                if src_fmt is not None and src_fmt != norm_fmt(LEVELS[lv][0], LEVELS[lv][1]):
+                    flags.add(f"原 Word 自動編號字形與{lv}級規範不同，已改為「{int2label(lv, counters[lv])}」，請確認")
                 new_label = int2label(lv, counters[lv])
                 if m and m.re is PREFIX[lv]:
                     if cn2int(m.group(1)) != counters[lv]:
@@ -1170,13 +1138,11 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                 cur_level = 1
                 counters = [0] * 6
                 m = STRUCT_RE[role].match(text)
-                p = add_para(doc, STRUCT[role][0], None if is_text else el, src, True, flags,
-                             text=(text[m.end():] if m else text) if is_text else None)
-                if m and not is_text:
-                    strip_prefix(p._p, m.end())
+                p = add_para(doc, STRUCT[role][0], el, src, True, flags)
+                strip_prefix(p._p, m.end() if m else 0)
                 if m:
                     x = cn2int(m.group(1))
-                elif not is_text and src_has_num(src, el):
+                elif src_has_num(src, el):
                     x = src_nums.get(el, 0)          # 來源是 Word 自動編號：用實際顯示的號碼
                 else:
                     x = None
@@ -1187,15 +1153,15 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                         starts.append((p._p, "chapter", None))
                     struct_seen, since_struct = True, 0
             elif role in ("group", "title", "att_title"):
-                p = add_para(doc, NAME_TITLE, None if is_text else el, src, True, flags,
-                             text=text.strip() if is_text else None)
+                p = add_para(doc, NAME_TITLE, el, src, True, flags)
+                strip_prefix(p._p, 0)
             elif role == "date":
-                p = add_para(doc, "制定日期", None if is_text else el, src, False, flags,
-                             text=text.strip() if is_text else None)
+                p = add_para(doc, "制定日期", el, src, False, flags)
+                strip_prefix(p._p, 0)
             else:
                 lvl = 5 if role == "flag" else cur_level
-                p = add_para(doc, BS(lvl), None if is_text else el, src, False, flags,
-                             text=text.strip() if is_text else None)
+                p = add_para(doc, BS(lvl), el, src, False, flags)
+                strip_prefix(p._p, 0)
             if i in att_starts:
                 start_elements.append(p._p)
                 starts.append((p._p, "att", att_starts[i]))
@@ -1212,7 +1178,10 @@ def generate(ex, lb, out_path, *, estimate_only=False):
             t = ti; ti += 1
             flags = set()
             new_tbl = format_table(el, head_rows.get(t, 1), doc, src, flags)
-            doc.element.body.find(qn("w:sectPr")).addprevious(new_tbl)
+            end = doc.element.body.find(qn("w:sectPr"))
+            if end.getprevious() is not None and end.getprevious().tag == qn("w:tbl"):
+                end.addprevious(parse_xml(f'<w:p {nsdecls("w")}/>'))   # 相鄰的表格之間留一個空白段落，否則會接成一個
+            end.addprevious(new_tbl)
             if flags:
                 report.append((f"表格{t}", "；".join(sorted(flags))))
 
@@ -1230,16 +1199,6 @@ def generate(ex, lb, out_path, *, estimate_only=False):
         add_body_end_bookmark(end)
     if dropped_breaks:
         report.append(("全文", f"已移除 {len(dropped_breaks)} 個只有手動分頁／換行的空白段落（第 {', '.join(str(x+1) for x in dropped_breaks)} 段），章與章之間改用分節符號"))
-
-    # 註解（python-docx 1.2 起才有 add_comment；舊版只列在報告，不中斷）
-    comments_ok = hasattr(doc, "add_comment")
-    if comments_ok:
-        for i, msg in comments:
-            p = para_obj.get(i)
-            if p is None:
-                continue
-            runs = p.runs or [p.add_run("")]
-            doc.add_comment(runs, text=msg, author=COMMENT_AUTHOR, initials="檢")
 
     set_footers(doc, kinds, infos, True)
     doc.save(out_path)
@@ -1278,19 +1237,12 @@ def generate(ex, lb, out_path, *, estimate_only=False):
             f.write(f"- 單元／章／節：{struct_note}\n")
         if ex.get("has_landscape_section"):
             f.write("- 來源有橫向頁面，已統一改為直向，請確認\n")
-        if comments_ok:
-            f.write("\n## 需確認的項目（已同步標成 Word 註解）\n\n")
-        else:
-            f.write("\n## 需確認的項目（這個環境的 python-docx 版本不支援 Word 註解，只列在本報告）\n\n")
+        f.write("\n## 需確認的項目（已同步標成 Word 註解）\n\n")
         if not report:
             f.write("- 無\n")
         for loc, msg in report:
             f.write(f"- {loc}：{msg}\n")
     return {"docx": out_path, "report": rp, "pdf_preview": pdf, "pages": total,
                       "main_pages": main_pages, "degraded": "；".join(DEGRADED) or None,
-                      "word_comments": comments_ok,
-                      "issues": len(report)}
+                      "kept": [i for i, _, _ in ordered], "issues": len(report)}
 
-
-if __name__ == "__main__":
-    print(json.dumps(main(*sys.argv[1:4]), ensure_ascii=False))

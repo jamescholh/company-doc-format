@@ -1,4 +1,4 @@
-"""套用隨附的第二版 Word 樣式。只使用 Python 標準函式庫，限文字與簡單表格。"""
+"""基本模式：套用隨附的第二版 Word 樣式。只使用 Python 標準函式庫，限文字與簡單表格。"""
 import io
 import re
 from pathlib import Path
@@ -38,11 +38,13 @@ def read_xml(data):
         if body is None or any(el.tag not in (W+"p", W+"tbl", W+"sectPr") for el in body):
             raise ValueError("文件包含無法保留的區塊。請改交一般 Word 段落或純文字。")
         tags = {el.tag.rsplit("}", 1)[-1] for el in body.iter()}
-        unsupported = tags.intersection({"sdt", "del", "ins", "oMath", "oMathPara", "txbxContent",
+        if tags & {"ins", "del", "moveFrom", "moveTo"} or any(t.endswith("Change") and t != "tblGridChange" for t in tags):
+            raise ValueError("原檔已有追蹤修訂。請先在 Word 接受或拒絕全部變更，再重新排版。")
+        unsupported = tags.intersection({"sdt", "oMath", "oMathPara", "txbxContent",
                                          "footnoteReference", "endnoteReference", "object", "chart",
-                                         "pict", "altChunk", "instrText", "fldSimple", "moveFrom", "moveTo"})
+                                         "pict", "altChunk", "instrText", "fldSimple"})
         if unsupported:
-            raise ValueError("含修訂、欄位或無法保留的物件，未重建檔案。請改用副本或只檢查。")
+            raise ValueError("含目錄等欄位、註腳、文字方塊、圖表或其他無法處理的物件，未排版。請改用移除這些內容的副本。")
         for name in z.namelist():
             if re.match(r"word/(header|footer)\d+\.xml$", name):
                 text = "".join(t.text or "" for t in ET.fromstring(z.read(name)).iter(W + "t"))
@@ -50,6 +52,8 @@ def read_xml(data):
                     raise ValueError("含自訂頁首文字，請先另存移除頁首的副本或只檢查。")
                 if name.startswith("word/footer") and PAGE_WORDS.sub("", text):
                     tags.add("footerText")
+            if name == "word/settings.xml" and b"<w:evenAndOddHeaders" in z.read(name):
+                tags.add("evenAndOdd")
         return body, tags
 
 
@@ -61,6 +65,7 @@ def inspect(body, tags):
     pi = ti = 0
     styles = {"chapter": "chapter", "unit": "unit", "section": "section", "docdate": "date",
               **{f"lvl{i}": f"h{i}" for i in range(1, 6)}}
+    names = {**{v[1]: v[0] for v in fmt.STRUCT.values()}, **{f"lvl{i}": fmt.HS(i) for i in fmt.LEVELS}}
     for el in body:
         if el.tag == W + "p":
             text = fmt.para_text(el)
@@ -72,7 +77,7 @@ def inspect(body, tags):
                 auto = True
                 if guess == "body":
                     guess = "auto-numbered?"
-            blocks.append(dict(kind="p", i=pi, text=text, style=sid, guess=guess, auto_num=auto))
+            blocks.append(dict(kind="p", i=pi, text=text, style=names.get(sid, sid), guess=guess, auto_num=auto))
             pi += 1
         elif el.tag == W + "tbl":
             rows = []
@@ -92,9 +97,38 @@ def inspect(body, tags):
     return {"source_docx": None, "blocks": blocks}
 
 
+def text_docx(text):
+    """純文字先轉成沒有格式的 Word 檔，每行一段，之後和一般 Word 檔走同一個流程。"""
+    with ZipFile(TEMPLATE) as z:
+        files = {k: z.read(k) for k in z.namelist()}
+    body = ET.fromstring(files["word/document.xml"]).find(W+"body")
+    section = body.find(W+"sectPr")
+    for ref in [c for c in section if c.tag in (W+"footerReference", W+"headerReference")]:
+        section.remove(ref)
+    body.clear()
+    for line in text.splitlines():
+        paragraph(body, None, line)
+    body.append(section)
+    return pack(files, body)
+
+
+def pack(files, body):
+    # 使用範本原有根節點，保留 mc:Ignorable 參照的命名空間宣告。
+    prefix = files["word/document.xml"].split(b"<w:body>", 1)[0]
+    if not prefix.endswith(b">") or b"<w:body>" not in files["word/document.xml"]:
+        raise ValueError("Word 範本結構已變更，請使用隨附的第二版。")
+    files["word/document.xml"] = prefix + ET.tostring(body, encoding="utf-8") + b"</w:document>"
+    output = io.BytesIO()
+    with ZipFile(output, "w", compression=ZIP_DEFLATED) as z:
+        for k, data in files.items():
+            z.writestr(k, fmt.fix_theme(k, data))
+    return output.getvalue()
+
+
 def paragraph(parent, style, text):
     p = element(parent, "p")
-    element(element(p, "pPr"), "pStyle", val=style)
+    if style:
+        element(element(p, "pPr"), "pStyle", val=style)
     r = element(p, "r")
     for j, value in enumerate(text.split("\t")):
         if j:
@@ -147,6 +181,8 @@ def generate(ex, lb, out_path):
     body.clear()
     for b in ex["blocks"]:
         if b["kind"] == "table":
+            if len(body) and body[-1].tag == W+"tbl":
+                element(body, "p")      # 相鄰的表格之間留一個空白段落，否則會接成一個
             table(body, b, headers[b["t"]])
             continue
         i, text = b["i"], b["text"]
@@ -168,32 +204,27 @@ def generate(ex, lb, out_path):
         else:
             style = {"group": "doctitle", "title": "doctitle", "date": "docdate",
                      "flag": "body5"}.get(role, f"body{level}")
-        paragraph(body, style, text)
+        paragraph(body, style, text.lstrip(" \u3000\t"))
     pages = fmt.estimate_main_pages(None, ["main"], False, body=body)
     if pages == 1:
         for ref in last_section.findall(W+"footerReference"):
             last_section.remove(ref)
     body.append(last_section)
-    # 使用範本原有根節點，保留 mc:Ignorable 參照的命名空間宣告。
-    prefix = files["word/document.xml"].split(b"<w:body>", 1)[0]
-    if not prefix.endswith(b">") or b"<w:body>" not in files["word/document.xml"]:
-        raise ValueError("Word 範本結構已變更，請使用隨附的第二版。")
-    files["word/document.xml"] = prefix + ET.tostring(body, encoding="utf-8") + b"</w:document>"
     fmt.report.clear()
     fmt.comments.clear()
     fmt.run_checks(lb["doc_type"], ordered, {})
-    with ZipFile(out_path, "x", compression=ZIP_DEFLATED) as output:
-        for k, data in files.items():
-            output.writestr(k, fmt.fix_theme(k, data))
+    with open(out_path, "xb") as f:
+        f.write(pack(files, body))
     report = Path(out_path).with_name(Path(out_path).stem + "_檢查報告.md")
     with report.open("x", encoding="utf-8") as f:
         f.write("# 基本模式排版檢查\n\n")
         f.write(f"使用第二版樣式。粗估 {pages} 頁，請在 Word 核對分頁與頁碼。\n\n")
-        f.write("僅保留純文字與簡單等寬表格。自動編號從一開始，未分章換頁，不保留原有局部字型、頁首頁尾或註解。未產生 PDF。\n\n")
-        f.write("## 需確認的項目\n\n")
+        f.write("表格改為等寬，自動編號從一開始，未分章換頁，未產生 PDF。\n\n")
+        f.write("## 需確認的項目（已同步標成 Word 註解）\n\n")
         for loc, msg in fmt.report:
             f.write(f"- {loc}　{msg}\n")
         if not fmt.report:
             f.write("- 內建檢查沒有標出其他問題。\n")
     return dict(report=str(report), docx=str(out_path), main_pages=pages,
-                word_comments=False, issues=len(fmt.report), pdf_preview=None)
+                kept=[i for i, _, _ in ordered], degraded="基本模式，頁數為粗估",
+                issues=len(fmt.report), pdf_preview=None)
