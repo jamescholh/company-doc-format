@@ -94,7 +94,10 @@ def inspect(body, tags):
             blocks.append(dict(kind="table", t=ti, rows=len(rows), cols=len(rows[0]),
                                preview=preview, cells=rows))
             ti += 1
-    return {"source_docx": None, "blocks": blocks}
+    # 原稿已有的換頁分節會保留，估算頁數時要算進去
+    breaks = sum((s.find(W+"type") is None or s.find(W+"type").get(W+"val") != "continuous")
+                 for s in list(body.iter(W+"sectPr"))[1:])
+    return {"blocks": blocks, "breaks": breaks}
 
 
 def text_docx(text):
@@ -142,17 +145,17 @@ def table(parent, block, headers):
     tbl = element(parent, "tbl")
     pr = element(tbl, "tblPr")
     element(pr, "tblStyle", val="TableGrid")
-    element(pr, "tblW", w=9638, type="dxa")
+    total = int(fmt.TABLE_WIDTH_CM / 2.54 * 1440)
+    element(pr, "tblW", w=total, type="dxa")
     element(pr, "tblLayout", type="fixed")
     grid = element(tbl, "tblGrid")
-    width = 9638 // block["cols"]
+    width = total // block["cols"]
     for _ in range(block["cols"]):
         element(grid, "gridCol", w=width)
     for j, row in enumerate(block["cells"]):
         tr = element(tbl, "tr")
         head = j < headers
         trpr = element(tr, "trPr")
-        element(trpr, "cantSplit")
         if head:
             element(trpr, "tblHeader")
         for cell in row:
@@ -160,7 +163,7 @@ def table(parent, block, headers):
             props = element(tc, "tcPr")
             element(props, "tcW", w=width, type="dxa")
             if head:
-                element(props, "shd", val="clear", fill=fmt.TABLE_HEADER_FILL)
+                element(props, "shd", val="clear", color="auto", fill=fmt.TABLE_HEADER_FILL)
             element(props, "vAlign", val="center")
             for text in cell:
                 paragraph(tc, "tblhead" if head else "tblbody", text)
@@ -205,7 +208,7 @@ def generate(ex, lb, out_path):
             style = {"group": "doctitle", "title": "doctitle", "date": "docdate",
                      "flag": "body5"}.get(role, f"body{level}")
         paragraph(body, style, text.lstrip(" \u3000\t"))
-    pages = fmt.estimate_main_pages(None, ["main"], False, body=body)
+    pages = max(fmt.estimate_main_pages(None, ["main"], False, body=body), 1 + ex.get("breaks", 0))
     if pages == 1:
         for ref in last_section.findall(W+"footerReference"):
             last_section.remove(ref)
@@ -219,7 +222,7 @@ def generate(ex, lb, out_path):
     with report.open("x", encoding="utf-8") as f:
         f.write("# 基本模式排版檢查\n\n")
         f.write(f"使用第二版樣式。粗估 {pages} 頁，請在 Word 核對分頁與頁碼。\n\n")
-        f.write("表格改為等寬，自動編號從一開始，未分章換頁，未產生 PDF。\n\n")
+        f.write("表格改為等寬，自動編號從一開始，沒有新增分章換頁，未產生 PDF。\n\n")
         f.write("## 需確認的項目（已同步標成 Word 註解）\n\n")
         for loc, msg in fmt.report:
             f.write(f"- {loc}　{msg}\n")

@@ -257,7 +257,7 @@ def needs_confirm(row):
 def notes_for(ex, lb, tags, count_pages=False):
     result = []
     if fmt.Document is None:
-        result.append("基本模式：表格改為等寬，編號自一開始，不做分章換頁。")
+        result.append("基本模式：表格改為等寬，編號自一開始，不新增分章換頁。")
     if "footerText" in tags:
         result.append("原頁尾有頁碼以外的文字，已用修訂換成公司頁碼。")
     if "evenAndOdd" in tags:

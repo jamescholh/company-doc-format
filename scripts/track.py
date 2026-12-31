@@ -429,11 +429,13 @@ class Tracker:
     # ---- 分節與頁尾 ----
 
     def section(self, old, k, first):
-        """k 是排版結果的節次。原檔自己的分節保留下來，但改成接續本頁，不影響版面。"""
+        """k 是排版結果的節次。原檔自己的分節保留下來，但改成接續本頁，不影響版面。
+        基本模式不處理分章換頁，所以原檔的換頁方式照舊。"""
         clean = self.sections[k]
         new = [c for c in clean if c.tag not in REFS]
         if not first:
-            new = [w("type", val="continuous")] + [c for c in new if c.tag not in (W + "type", W + "pgNumType")]
+            kind = [w("type", val="continuous")] if fmt.Document else old.findall(W + "type")
+            new = kind + [c for c in new if c.tag not in (W + "type", W + "pgNumType")]
         el = self.props("sectPr", old, new)
         owner = k
         while owner and self.footers[owner] is None:
