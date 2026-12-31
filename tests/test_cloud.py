@@ -478,6 +478,19 @@ class CloudTests(unittest.TestCase):
             self.assertEqual([p.find(W+"pPr") for p in kept.findall(W+"p")][:3], [None]*3)
             self.assertEqual([build.para_text(p) for p in body.findall(W+"p")][-3:], ["目的", "內文不可出現在摘要裡。", "檢查"])
 
+    def test_sentences_stay_out_of_the_contents(self):
+        """整句的條列照樣編號，但不列入目錄；短標題要列入。"""
+        self.src.write_text(BASE + "(一)每月檢查一次並記錄結果。\n(二)借用\n1.服務對象：\n", encoding="utf-8")
+        _, res = self.make(self.src)
+        rows = [(build.para_text(p), [e.get(W+"val") for e in p.iter(W+"outlineLvl")]) for p in self.xml(res).iter(W+"p")]
+        self.assertEqual(rows[-3:], [("每月檢查一次並記錄結果。", ["9"]), ("借用", []), ("服務對象：", [])])
+
+    def test_contents_without_outline_is_reported(self):
+        for name, code, asks in (("a", self.TOC, True), ("b", self.TOC.replace(b'1-3"', b'1-3" \\u'), False)):
+            src = self.patched(name + ".docx", [("word/document.xml", b"<w:p>", code + b"<w:p>")], basic.text_docx(BASE))
+            notes = cloud.run(src, self.root/name)["notes"]
+            self.assertEqual(any("重新插入" in n for n in notes), asks)
+
     def test_header_and_footnotes_are_kept(self):
         note = b'<w:r><w:rPr><w:vertAlign w:val="superscript"/><w:sz w:val="16"/></w:rPr><w:footnoteReference w:id="2"/></w:r></w:p>'
         header = f'<w:hdr xmlns:w="{W[1:-1]}"><w:p><w:r><w:t>頁首文字</w:t></w:r></w:p></w:hdr>'.encode()

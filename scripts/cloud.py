@@ -20,7 +20,7 @@ else:
     import extract
     import track
 
-VERSION = "2026-12-31b"
+VERSION = "2026-12-31c"
 HOME = Path(__file__).resolve().parent.parent
 # 技能的全部檔案，各平台都用同一份；company.json 是公司自己的設定，不在內
 FILES = ("SKILL.md", "spec-summary.md", "sample.txt", "scripts/cloud.py", "scripts/basic.py",
@@ -320,7 +320,9 @@ def notes_for(ex, lb, tags, count_pages=False, pictures=()):
     if fmt.Document is None:
         result.append("基本模式：表格改為等寬，編號依序遞增，不新增分章換頁。")
     if "keptBlock" in tags or ex.get("fixed"):
-        result.append("目錄等內容保留原樣。接受修訂後，請在 Word 的目錄上按右鍵，選「更新功能變數」。")
+        result.append("目錄等內容保留原樣。接受所有修訂後，請在 Word 的目錄上按右鍵，選「更新功能變數」→「更新整個目錄」。")
+    if "tocWithoutOutline" in tags:
+        result.append("這份目錄沒有設定讀取大綱階層，更新後可能抓不到標題，請刪除後重新插入「自動目錄」。")
     if "headerText" in tags:
         result.append("原頁首保留，沒有排版。")
     if "footerText" in tags:

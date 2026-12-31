@@ -239,7 +239,7 @@ class Tracker:
         self.cut(p, len(source) - len(result))
         old_id = style_id(clean)
         props = clean.find(W + "pPr")
-        self.restyle(p, [self.mapped(c) for c in props if c.tag in (W + "pStyle", W + "numPr")])
+        self.restyle(p, [self.mapped(c) for c in props if c.tag in (W + "pStyle", W + "numPr", W + "outlineLvl")])
         heading = old_id in self.bold_from_style
         for _, r in list(runs(p)):
             self.format_run(r, heading)

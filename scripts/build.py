@@ -24,6 +24,7 @@ TABLE_WIDTH_CM = 17.0
 TABLE_HEADER_FILL = "E7E6E6"
 DATE_ALIGN = "right"     # 制定日期對齊：left/center/right（Excel 未規定，預設靠右）
 DROP_EMPTY = True        # 刪除空白段落（間距改由段後 0.5 行處理）
+TOC_CHARS = 40             # 編號段落超過這個字數，或以句號等結尾時，當成條列文句，不列入目錄
 COMPANY_FILE = "company.json"   # 公司專用設定，放在技能根目錄，不提交到公開儲存庫；沒有這個檔就不檢查集團名稱
 COMMENT_AUTHOR = "排版檢查"
 SOFFICE_PATH = ""          # LibreOffice 的 soffice 完整路徑；留空則自動尋找
@@ -469,6 +470,25 @@ def int2label(level, n):
         return digits[n // 10] + ten + (digits[n % 10] if n % 10 else "")
     return {1: cn(n, big, "拾") + "、", 2: cn(n, small, "十") + "、", 3: f"({cn(n, small, '十')})",
             4: f"{n}.", 5: f"({n})"}[level]
+
+
+def is_sentence(text):
+    """編號後面是整句說明而不是標題。這種段落照樣編號，但不列入目錄和導覽窗格。"""
+    text = text.strip()
+    return len(text) > TOC_CHARS or text.endswith(("。", "；", "，", ";"))
+
+
+def style_of(el):
+    s = el.find(qn("w:pPr") + "/" + qn("w:pStyle"))
+    return s.get(qn("w:val")) if s is not None else None
+
+
+def leave_out_of_toc(el, style_name, text):
+    """已經套過規範標題樣式的段落照原設定，其餘依文字判斷。"""
+    if style_name in {HS(lv) for lv in LEVELS}:
+        level = el.find(qn("w:pPr") + "/" + qn("w:outlineLvl"))
+        return level is not None and level.get(qn("w:val")) == "9"
+    return is_sentence(text)
 
 
 def next_number(counters, level, original):
@@ -1123,6 +1143,7 @@ def generate(ex, lb, out_path, *, estimate_only=False):
     src = Document(ex["source_docx"])
     src_elems = [e for e in src.element.body.iterchildren() if e.tag in (qn("w:p"), qn("w:tbl"))]
     src_nums = source_numbers(src)
+    styled = {s.style_id: s.name for s in src.styles}
     counters = [0] * 6
     cur_level = 1
     ordered, flags_by_i, para_obj, start_elements, numbers = [], {}, {}, [], {}
@@ -1160,6 +1181,8 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                 number = numbers[i] = next_number(counters, lv, original)
                 p = add_para(doc, HS(lv), el, src, True, flags)
                 strip_prefix(p._p, m.end() if m else 0)
+                if leave_out_of_toc(el, styled.get(style_of(el)), text[m.end():] if m else text):
+                    p._p.get_or_add_pPr().append(parse_xml(f'<w:outlineLvl {nsdecls("w")} w:val="9"/>'))
                 src_fmt = src_num_format(src, el)
                 if src_fmt is not None and src_fmt != norm_fmt(LEVELS[lv][0], LEVELS[lv][1]):
                     flags.add(f"原 Word 自動編號字形與{lv}級規範不同，已改為「{int2label(lv, number)}」，請確認")

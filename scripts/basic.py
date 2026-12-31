@@ -36,6 +36,8 @@ def read_xml(data):
         parts = [xml] + [z.read(n) for n in z.namelist() if re.match(r"word/(header|footer|footnotes|endnotes)\d*\.xml$", n)]
         if any(re.search(rb"<w:(ins|del|moveFrom|moveTo|(pPr|rPr|tblPr|trPr|tcPr|sectPr)Change)[ >]", part) for part in parts):
             raise ValueError("原檔已有追蹤修訂。請先在 Word 接受或拒絕全部變更，再重新排版。")
+        codes = [t.text or "" for t in (body.iter(W+"instrText") if body is not None else ()) if (t.text or "").split()[:1] == ["TOC"]]
+        no_outline = any("\\u" not in c for c in codes)
         kept = [e for e in (body if body is not None else ()) if e.tag == W+"sdt"]      # 目錄、封面等整塊內容保留原樣
         for el in kept + [e for e in (body if body is not None else ()) if e.tag in MARKERS]:
             body.remove(el)
@@ -44,6 +46,8 @@ def read_xml(data):
         tags = {el.tag.rsplit("}", 1)[-1] for el in body.iter()}
         if kept:
             tags.add("keptBlock")
+        if no_outline:
+            tags.add("tocWithoutOutline")
         unsupported = tags.intersection({"sdt", "oMath", "oMathPara", "txbxContent",
                                          "object", "chart", "pict", "altChunk"})
         if unsupported:
@@ -102,7 +106,8 @@ def inspect(body, tags):
                 auto = True
                 if guess == "body":
                     guess = "auto-numbered?"
-            blocks.append(dict(kind="p", i=pi, text=text, style=names.get(sid, sid), guess=guess, auto_num=auto))
+            blocks.append(dict(kind="p", i=pi, text=text, style=names.get(sid, sid), guess=guess, auto_num=auto,
+                               out_of_toc=fmt.leave_out_of_toc(el, names.get(sid, sid), text)))
             pi += 1
         elif el.tag == W + "tbl":
             rows = []
@@ -153,10 +158,13 @@ def pack(files, body):
     return output.getvalue()
 
 
-def paragraph(parent, style, text):
+def paragraph(parent, style, text, in_toc=True):
     p = element(parent, "p")
     if style:
-        element(element(p, "pPr"), "pStyle", val=style)
+        props = element(p, "pPr")
+        element(props, "pStyle", val=style)
+        if not in_toc:
+            element(props, "outlineLvl", val=9)
     r = element(p, "r")
     for j, value in enumerate(text.split("\t")):
         if j:
@@ -232,7 +240,7 @@ def generate(ex, lb, out_path):
         else:
             style = {"group": "doctitle", "title": "doctitle", "date": "docdate",
                      "flag": "body5"}.get(role, f"body{level}")
-        paragraph(body, style, text.lstrip(" \u3000\t"))
+        paragraph(body, style, text.lstrip(" \u3000\t"), not (role.startswith("h") and b["out_of_toc"]))
     pages = max(fmt.estimate_main_pages(None, ["main"], False, body=body), 1 + ex.get("breaks", 0))
     if pages == 1:
         for ref in last_section.findall(W+"footerReference"):
