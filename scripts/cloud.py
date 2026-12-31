@@ -20,7 +20,7 @@ else:
     import extract
     import track
 
-VERSION = "2026-12-31c"
+VERSION = "2026-12-31d"
 HOME = Path(__file__).resolve().parent.parent
 # 技能的全部檔案，各平台都用同一份；company.json 是公司自己的設定，不在內
 FILES = ("SKILL.md", "spec-summary.md", "sample.txt", "scripts/cloud.py", "scripts/basic.py",
@@ -180,8 +180,14 @@ def attachment_starts(blocks, changes):
         no = fmt.cn2int(m[1]) if m else att_number(text)
         if fix == "att_title" or (fix is None and no):
             found[b["i"]] = (no, fix is not None)
-    filled = {b["i"] for b, after in zip(content, content[1:])
-              if b["kind"] == "p" and b["i"] in found and not (after["kind"] == "p" and after["i"] in found)}
+    # 前後都沒有緊鄰其他附件的才算有內容。連著好幾行附件是清單，除非最後一行的編號在前面出現過
+    order = [b["i"] if b["kind"] == "p" and b["i"] in found else None for b in content]
+    filled, numbers = set(), []
+    for before, i, after in zip([None] + order, order, order[1:] + [None]):
+        if i is not None:
+            if after is None and i != order[-1] and (before is None or found[i][0] in numbers):
+                filled.add(i)
+            numbers.append(found[i][0])
     starts, rejected = {}, {}
     fixed = {no for no, by_user in found.values() if by_user and no}
     for i, (no, by_user) in found.items():
@@ -191,7 +197,7 @@ def attachment_starts(blocks, changes):
             starts[i] = no
         elif no in fixed or i != best:
             rejected[i] = "附件編號重複，可能是附件清單，暫作內文"
-        elif not filled:
+        elif i not in filled:
             rejected[i] = "後面沒有附件內容，可能是附件清單，暫作內文"
         else:
             starts[i] = no
@@ -243,7 +249,8 @@ def guess(b, n, after=None):
 def plan(ex, changes):
     labels = dict(paragraphs=[], tables=[], attachments=[], doc_type=None)
     rows, used = [], set()
-    n, counters = 0, [0]*6
+    n, numbering = 0, fmt.Numbering()
+    labels["numbers"] = {}
     fixed = set(ex.get("fixed", ()))
     labels["paragraphs"].extend(dict(i=i, role="keep") for i in sorted(fixed))
     blocks = [b for b in ex["blocks"] if b["kind"] == "table" or b["i"] not in fixed]
@@ -282,12 +289,12 @@ def plan(ex, changes):
             labels["attachments"].append(dict(start_i=i, no=no))
             reason = ("已修正，" if key in changes else CONFIRM) + f"附件 {no} 起點，會另起一節並獨立編頁碼"
         if role in fmt.STRUCT or role == "att_title":
-            counters = [0]*6
+            numbering.reset()
         if role.startswith("h"):
             level = int(role[1])
             m = fmt.PREFIX[level].match(text)
             original = fmt.cn2int(m[1]) if m else b.get("auto_no")
-            number = fmt.next_number(counters, level, original)
+            number, broken = numbering.next(level, original, auto=not m)
             expected = fmt.int2label(level, number)
             known = b.get("style") in extract.STYLE_ROLES        # 已經套過規範樣式
             if b.get("auto_num") and not m:
@@ -296,8 +303,14 @@ def plan(ex, changes):
                 changed = not known and not text.startswith(expected)
             if changed:
                 reason = "需確認，自動編號預計為 " + expected
+            elif broken:
+                reason = "需確認，編號不連續，照原稿保留"
         if b.get("auto_num") and role not in fmt.STRUCT and not role.startswith("h"):
-            reason = "需確認，原自動編號會消失，請指定為標題或確認只留內文"
+            if key not in changes and b.get("auto_ref") and role in ("flag", "body"):
+                labels["numbers"][i] = b["auto_ref"]
+                reason = "需確認，對不上規範的五級，原編號或項目符號保留"
+            else:
+                reason = "需確認，原自動編號會消失"
         if role in fmt.STRUCT and b.get("style") not in extract.STYLE_ROLES:
             reason = "依單元／章／節重新編號"
         if role != "body" or (reason and text):
@@ -462,7 +475,7 @@ def run(source, folder, fixes=None, check=False, estimate=False):
         clean = Path(dest).read_bytes()
         pdf = Path(result["pdf_preview"]).read_bytes() if result["pdf_preview"] and not pictures else None
         verify(clean, ex, lb)
-        output = track.track(data, clean, result.pop("kept"), fmt.comments + doubt_comments(ex["blocks"], rows), ex["fixed"])
+        output = track.track(data, clean, result.pop("kept"), fmt.comments + doubt_comments(ex["blocks"], rows), ex["fixed"], lb["numbers"])
         summary = Path(result["report"]).read_bytes() + judgement(rows).encode("utf-8")
         write_docx(target, output, original, pictures)
         write_new(report, summary)

@@ -167,49 +167,60 @@ class Tracker:
         for parent, r in list(runs(p)):
             if n <= 0:
                 break
-            gone = []
-            for c in list(r):
-                if n <= 0:
-                    break
-                if c.tag == W + "t":
+            pieces = []                      # 依原順序切成 [(要不要刪除, 內容)]，編號旁的其他標記留在原位
+            for c in [c for c in r if c.tag != W + "rPr"]:
+                gone = 0 < n and c.tag == W + "tab"
+                if n > 0 and c.tag == W + "t":
                     text = c.text or ""
                     take = min(n, len(text))
-                    if take:
-                        d = w("delText")
-                        d.text = text[:take]
-                        d.set(SPACE, "preserve")
-                        gone.append(d)
                     n -= take
-                    if take == len(text):
-                        r.remove(c)
-                    else:
+                    if 0 < take < len(text):
+                        head = w("t")
+                        head.text = text[:take]
+                        pieces.append((True, head))
                         c.text = text[take:]
                         c.set(SPACE, "preserve")
-                elif c.tag == W + "tab":
-                    r.remove(c)
-                    gone.append(c)
+                    else:
+                        gone = take > 0
+                elif gone:
                     n -= 1
-            if gone:
-                parent.insert(list(parent).index(r), self.mark("del", self.run_like(r, gone)))
-            if all(c.tag == W + "rPr" for c in r):
-                parent.remove(r)
+                pieces.append((gone, c))
+            groups = []
+            for gone, c in pieces:
+                if not groups or groups[-1][0] != gone:
+                    groups.append((gone, []))
+                groups[-1][1].append(c)
+            if not any(gone for gone, _ in groups):
+                continue
+            new = []
+            for gone, children in groups:
+                part = self.run_like(r, children)
+                if gone:
+                    self.delete_text(part)
+                new.append(self.mark("del", part) if gone else part)
+            at = list(parent).index(r)
+            parent[at:at + 1] = new
         if n > 0:
             raise ValueError("手打編號無法標成修訂，未交付排版檔。")
 
     @staticmethod
     def run_like(r, children):
         props = r.find(W + "rPr")
-        el = ET.Element(W + "r")
+        el = ET.Element(W + "r", r.attrib)
         el.extend(([copy.deepcopy(props)] if props is not None else []) + children)
         return el
+
+    @staticmethod
+    def delete_text(r):
+        for c in r:
+            c.tag = {W + "t": W + "delText", W + "instrText": W + "delInstrText"}.get(c.tag, c.tag)
+            if c.tag == W + "delText":
+                c.set(SPACE, "preserve")
 
     def erase(self, p):
         """把段落裡的內容全部標成刪除。"""
         for parent, r in list(runs(p)):
-            for c in r:
-                c.tag = {W + "t": W + "delText", W + "instrText": W + "delInstrText"}.get(c.tag, c.tag)
-                if c.tag == W + "delText":
-                    c.set(SPACE, "preserve")
+            self.delete_text(r)
             replace(parent, r, self.mark("del", r))
 
     def restyle(self, p, new):
@@ -232,14 +243,18 @@ class Tracker:
             props.insert(at, rpr)
         rpr.insert(0, self.mark(tag))
 
-    def paragraph(self, p, clean):
+    def paragraph(self, p, clean, number=None):
+        """number 是要保留的原編號 (編號代號, 層)，用在對不上規範五級的編號與項目符號。"""
         source, result = fmt.para_text(p), fmt.para_text(clean)
         if not source.endswith(result):
             raise ValueError("段落文字和排版結果對不起來，未交付排版檔。")
         self.cut(p, len(source) - len(result))
         old_id = style_id(clean)
         props = clean.find(W + "pPr")
-        self.restyle(p, [self.mapped(c) for c in props if c.tag in (W + "pStyle", W + "numPr", W + "outlineLvl")])
+        new = [self.mapped(c) for c in props if c.tag in (W + "pStyle", W + "numPr", W + "outlineLvl")]
+        if number:
+            new.insert(1, w("numPr", w("ilvl", val=number[1]), w("numId", val=number[0])))
+        self.restyle(p, new)
         heading = old_id in self.bold_from_style
         for _, r in list(runs(p)):
             self.format_run(r, heading)
@@ -527,8 +542,10 @@ class Tracker:
 
     # ---- 主流程 ----
 
-    def apply(self, kept, notes, fixed=()):
-        """kept 是排版結果依序保留的原段落編號，notes 是 [(原段落編號, 註解文字)]，fixed 是保留原樣的段落編號。"""
+    def apply(self, kept, notes, fixed=(), numbers=None):
+        """kept 是排版結果依序保留的原段落編號，notes 是 [(原段落編號, 註解文字)]，fixed 是保留原樣的段落編號，
+        numbers 是 {原段落編號: 要保留的原編號}。"""
+        numbers = numbers or {}
         clean_styles = parse(self.clean[STYLES])[0]
         by_name = {style_name(s): s.get(W + "styleId") for s in clean_styles.findall(W + "style")}
         self.footer_id = by_name.get("footer", "Footer")
@@ -608,7 +625,7 @@ class Tracker:
                 self.table(el, clean)
                 continue
             old = el.find(f"{W}pPr/{W}sectPr")
-            self.paragraph(el, clean)
+            self.paragraph(el, clean, numbers.get(i))
             self.copy_bookmark(clean, el)
             paragraphs[i] = el
             if old is not None:
@@ -764,11 +781,30 @@ def check(source, clean, data):
     old, new = ET.fromstring(before[DOC]), ET.fromstring(after[DOC])
     known = {e.get(W + "id") for e in old.iter(W + "commentReference")}
     added = {e.get(W + "id") for e in new.iter(W + "commentReference")} - known
-    if shape(settle(new, False).find(W + "body"), added) != shape(old.find(W + "body"), set()):
-        raise ValueError("拒絕修訂後和原稿不同，未交付排版檔。")
+    a, b = blocks(settle(new, False).find(W + "body"), added), blocks(old.find(W + "body"), set())
+    if a != b:
+        where = [name for (name, x), (_, y) in zip(b, a) if x != y] if len(a) == len(b) else []
+        raise ValueError("拒絕修訂後和原稿不同，未交付排版檔。" + (
+            f"共 {len(where)} 處：" + "、".join(where[:20]) if where else "段落數量不同。"))
 
 
-def track(source, clean, kept, notes=(), fixed=()):
-    data = Tracker(source, clean).apply(kept, notes, set(fixed))
+def blocks(body, comments):
+    """[(P 段號或 T 表號, 摘要)]，核對不符時可以指出位置。"""
+    result, count = [], {"p": 0, "tbl": 0}
+    for el in body:
+        name = el.tag.replace(W, "")
+        if name in count:
+            count[name] += 1
+        label = {"p": "P", "tbl": "T"}.get(name)
+        box = ET.Element("box")
+        box.append(el)
+        content = shape(box, comments)
+        if content:
+            result.append((f"{label}{count[name]}" if label else name, content))
+    return result
+
+
+def track(source, clean, kept, notes=(), fixed=(), numbers=None):
+    data = Tracker(source, clean).apply(kept, notes, set(fixed), numbers)
     check(source, clean, data)
     return data

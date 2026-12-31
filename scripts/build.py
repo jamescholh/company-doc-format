@@ -491,11 +491,27 @@ def leave_out_of_toc(el, style_name, text):
     return is_sentence(text)
 
 
-def next_number(counters, level, original):
-    """算出這個標題的號碼並更新計數。原稿從 1 重新編號時照原稿，其餘依序遞增。"""
-    counters[level] = 1 if original == 1 and Document is not None else counters[level] + 1
-    counters[level+1:] = [0] * (len(counters) - level - 1)
-    return counters[level]
+class Numbering:
+    """決定各級標題的號碼。Word 自動編號一律照原稿；手打編號重新從 1 開始，或接續同一層前面出現過的號碼時，也照原稿，
+    其餘（例如漏號）依序遞增並請使用者確認。"""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.last, self.seen = [0] * 6, [set() for _ in range(6)]
+
+    def next(self, level, original, auto=False):
+        """回傳 (號碼, 自動編號是否不連續)。"""
+        natural, seen = self.last[level] + 1, self.seen[level]
+        follows = original == 1 or original is not None and original - 1 in seen
+        keep = original and Document is not None and (auto or follows)
+        number = original if keep else natural
+        self.last[level] = number
+        seen.add(number)
+        for lower in range(level + 1, 6):
+            self.last[lower], self.seen[lower] = 0, set()
+        return number, bool(keep and number != natural and not follows)
 
 
 def norm_fmt(fmt, txt):
@@ -703,7 +719,7 @@ def run_checks(doc_type, ordered, flags_by_i):
                 note(i, f"層級跳級：前一個標題是{last}級，這裡直接到{lv}級")
             last = lv
         if r == "flag":
-            note(i, "超過五級或無法判斷層級，請人工處理（暫以五級內文排版）")
+            note(i, "超過五級或無法判斷層級，請人工處理（暫以五級內文排版，原有的 Word 編號或項目符號保留）")
     for i, fl in flags_by_i.items():
         for f in sorted(fl):
             note(i, f)
@@ -1144,7 +1160,7 @@ def generate(ex, lb, out_path, *, estimate_only=False):
     src_elems = [e for e in src.element.body.iterchildren() if e.tag in (qn("w:p"), qn("w:tbl"))]
     src_nums = source_numbers(src)
     styled = {s.style_id: s.name for s in src.styles}
-    counters = [0] * 6
+    numbering = Numbering()
     cur_level = 1
     ordered, flags_by_i, para_obj, start_elements, numbers = [], {}, {}, [], {}
     starts, dropped_breaks, in_att = [], [], False
@@ -1178,7 +1194,8 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                     if m:
                         break
                 original = cn2int(m.group(1)) if m and m.re is PREFIX[lv] else None if m else src_nums.get(el)
-                number = numbers[i] = next_number(counters, lv, original)
+                number, broken = numbering.next(lv, original, auto=not m)
+                numbers[i] = number
                 p = add_para(doc, HS(lv), el, src, True, flags)
                 strip_prefix(p._p, m.end() if m else 0)
                 if leave_out_of_toc(el, styled.get(style_of(el)), text[m.end():] if m else text):
@@ -1192,11 +1209,13 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                         flags.add(f"編號改變：原「{m.group(0).strip()}」→ 新「{new_label}」，請確認文中引用")
                 elif m:
                     flags.add(f"原編號「{m.group(0).strip()}」與判定的{lv}級格式不同，已改為「{new_label}」")
+                elif broken:
+                    flags.add(f"編號不連續：照原稿保留「{new_label}」，請確認")
                 elif original and original != number:
                     flags.add(f"編號改變：原「{int2label(lv, original)}」→ 新「{new_label}」，請確認文中引用")
             elif role in STRUCT:
                 cur_level = 1
-                counters = [0] * 6
+                numbering.reset()
                 m = STRUCT_RE[role].match(text)
                 p = add_para(doc, STRUCT[role][0], el, src, True, flags)
                 strip_prefix(p._p, m.end() if m else 0)
@@ -1227,7 +1246,7 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                 starts.append((p._p, "att", att_starts[i]))
                 in_att = True
                 cur_level = 1
-                counters = [0] * 6
+                numbering.reset()
             ordered.append((i, role, text))
             para_obj[i] = p
             if not (role in STRUCT and STRUCT[role][6]):

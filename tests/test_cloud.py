@@ -153,6 +153,22 @@ class CloudTests(unittest.TestCase):
         for tag in ("Change ", "<w:ins ", "<w:del "):
             self.assertNotIn(tag, accepted)
 
+    def test_markers_around_typed_numbers(self):
+        """真實文件的編號常被切成好幾段，中間夾著換頁位置等標記，順序要保持不變。"""
+        mark, t = b"<w:lastRenderedPageBreak/>", lambda x: b'<w:t xml:space="preserve">' + x.encode() + b"</w:t>"
+        plain = b"<w:p><w:r>" + t("壹、目的")
+        for n, runs in enumerate((mark + t("壹、目的"), t("壹") + mark + t("、目的"), t("壹、") + mark + t("目的"),
+                                  t("壹") + b"</w:r><w:proofErr w:type=\"spellStart\"/><w:r>" + mark + t("、 ") + (b"<w:noBreakHyphen/>" if build.Document else b"") + t("目的"))):
+            src = self.patched("markers.docx", [("word/document.xml", plain, b"<w:p><w:r>" + runs)], basic.text_docx(BASE))
+            r = cloud.run(src, self.root/f"markers{n}")
+            texts = [build.para_text(p) for p in self.xml(dict(docx=self.settled(r["docx"], True))).iter(W+"p")]
+            self.assertEqual(texts[3], "目的")
+
+    def test_check_names_the_paragraph(self):
+        source, other = basic.text_docx(BASE), basic.text_docx(BASE.replace("檢查", "檢驗"))
+        with mock.patch.object(track, "looks", return_value=[]), self.assertRaisesRegex(ValueError, "共 1 處：P6"):
+            track.check(source, source, other)
+
     def test_check_blocks_wrong_result(self):
         """修訂檔和原稿或排版結果對不起來時不交付。"""
         source = basic.text_docx(BASE)
@@ -332,6 +348,8 @@ class CloudTests(unittest.TestCase):
             self.assertIn("需確認", rows[key][1])
         rows, _ = self.roles(BASE + "附件一：借用單\n附件二：歸還單")
         self.assertFalse([k for k, v in rows.items() if v[0] == "附件標題"])
+        rows, _ = self.roles(BASE + "附件一：借用單\n附件二：歸還單\n\n以上。")          # 清單後面還有短句
+        self.assertFalse([k for k, v in rows.items() if v[0] == "附件標題"])
         rows, _ = self.roles(BASE + "附件一：借用單\n附件二：歸還單", {"P7": "att_title"})
         self.assertEqual(rows["P7"][0], "附件標題")
 
@@ -459,6 +477,7 @@ class CloudTests(unittest.TestCase):
 
     # ---- 保留原樣的內容 ----
 
+    extra = ()
     TOC = (b'<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TOC \\o "1-3" </w:instrText></w:r>'
            b'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>TOC-1</w:t></w:r></w:p>'
            b'<w:p><w:r><w:t>TOC-2</w:t></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>')
@@ -527,6 +546,14 @@ class CloudTests(unittest.TestCase):
                                  ("bullet", "\uf06c", None), ("lowerLetter", "%1.", "deeper")):
             self.assertEqual(extract.auto_level(fmt, text), level, (fmt, text))
 
+    def test_typed_numbers(self):
+        """重新從頭開始、或接續前面出現過的號碼時照原稿；漏號才改並提醒。"""
+        n = build.Numbering()
+        got = [n.next(2, x)[0] for x in (1, 2, 1, 2, 3, 3, 5)]
+        self.assertEqual(got, [1, 2, 1, 2, 3, 3, 4] if build.Document else [1, 2, 3, 4, 5, 6, 7])
+        if build.Document:
+            self.assertEqual([n.next(4, x, auto=True) for x in (1, 2, 7, 8)], [(1, False), (2, False), (7, True), (8, False)])
+
     @unittest.skipUnless(build.Document, "自動編號需要 python-docx")
     def test_numbering_is_kept(self):
         """自動編號與手打編號重新從頭開始時，照原稿重新起算，前後層級不受影響。"""
@@ -538,13 +565,16 @@ class CloudTests(unittest.TestCase):
         first = numbering.find(build.qn("w:num"))
         first.addprevious(parse_xml(f'<w:abstractNum {nsdecls("w")} w:abstractNumId="70"><w:lvl w:ilvl="0"><w:start w:val="1"/>'
                                     '<w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>'))
+        first.addprevious(parse_xml(f'<w:abstractNum {nsdecls("w")} w:abstractNumId="80"><w:lvl w:ilvl="0"><w:start w:val="1"/>'
+                                    '<w:numFmt w:val="bullet"/><w:lvlText w:val="●"/></w:lvl></w:abstractNum>'))
+        numbering.append(parse_xml(f'<w:num {nsdecls("w")} w:numId="81"><w:abstractNumId w:val="80"/></w:num>'))
         for n in (71, 72):
             numbering.append(parse_xml(f'<w:num {nsdecls("w")} w:numId="{n}"><w:abstractNumId w:val="70"/><w:lvlOverride w:ilvl="0">'
                                        '<w:startOverride w:val="1"/></w:lvlOverride></w:num>'))
         want = []
         for text, num, label in (("範例事業集團", 0, 0), ("文件管理規範", 0, 0), ("2026/3/4", 0, 0), ("壹、目的", 0, 1), ("一、甲", 0, 1),
                                  ("項目", 71, 1), ("項目", 71, 2), ("說明文字。", 0, 0), ("項目", 72, 1), ("項目", 72, 2), ("二、乙", 0, 2),
-                                 ("貳、範圍", 0, 2), ("一、丙", 0, 1), ("一、重新開始", 0, 1), ("二、丁", 0, 2), ("參、附則", 0, 3)):
+                                 ("貳、範圍", 0, 2), ("一、丙", 0, 1), ("一、重新開始", 0, 1), ("二、丁", 0, 2), ("參、附則", 0, 3)) + self.extra:
             p = doc.add_paragraph(text)
             if num:
                 p._p.get_or_add_pPr().append(parse_xml(f'<w:numPr {nsdecls("w")}><w:ilvl w:val="0"/><w:numId w:val="{num}"/></w:numPr>'))
@@ -552,13 +582,19 @@ class CloudTests(unittest.TestCase):
         src = self.root/"numbers.docx"
         doc.save(src)
         r, res = self.make(src)
-        self.assertEqual((r["need_confirm"], r["reasons"]), (0, {}))
+        self.assertEqual(r["need_confirm"], len(self.extra))
         out = Document(res["docx"])
         shown = build.source_numbers(out)
         self.assertEqual([shown.get(p._p, 0) for p in out.paragraphs], want)
         again = cloud.run(res["docx"], self.root/"again")
         marks = track.unpack(Path(again["docx"]).read_bytes())["word/document.xml"]
         self.assertIsNone(re.search(rb"<w:(\w+Change|ins|del) ", marks))
+
+    @unittest.skipUnless(build.Document, "自動編號需要 python-docx")
+    def test_bullets_are_kept(self):
+        """對不上規範的項目符號保留，加註解提醒。"""
+        self.extra = (("符號項目", 81, 1), ("符號項目", 81, 2))
+        self.test_numbering_is_kept()
 
     def test_version_ignores_quotes(self):
         """有的平台儲存 Skill 時會改動說明欄的引號，版本碼不應該因此不同。"""
