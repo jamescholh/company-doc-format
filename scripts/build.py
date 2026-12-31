@@ -205,8 +205,30 @@ def set_style(st, ppr_inner, rpr_xml, based_on="Normal", next_id=None):
         anchor.addprevious(parse_xml(f'<w:qFormat {nsdecls("w")}/>'))
 
 
+def fix_theme(name, blob):
+    """佈景主題字型改成規範字型，亞洲語言改成繁體中文。
+    內建範本的主題字型是新細明體，之後在 Word 套用內建標題、插入目錄標題或貼上使用主題字型的文字時會變成新細明體。"""
+    if name.endswith("theme/theme1.xml"):
+        def one(m):
+            s = re.sub(r'(<a:latin typeface=")[^"]*', rf"\g<1>{FONT_LATIN}", m[0])
+            s = re.sub(r'(<a:ea typeface=")[^"]*', rf"\g<1>{FONT_EA}", s)
+            return re.sub(r'(<a:font script="Hant" typeface=")[^"]*', rf"\g<1>{FONT_EA}", s)
+        text = re.sub(r"<a:(major|minor)Font>.*?</a:\1Font>", one, blob.decode("utf-8"), flags=re.S)
+    elif name.endswith("word/settings.xml"):
+        text = re.sub(r"<w:themeFontLang[^>]*/>", '<w:themeFontLang w:val="en-US" w:eastAsia="zh-TW"/>', blob.decode("utf-8"))
+    else:
+        return blob
+    return text.encode("utf-8")
+
+
 def setup_document():
     doc = Document()
+    for part in doc.part.package.iter_parts():
+        if part.partname.endswith("theme/theme1.xml"):
+            part._blob = fix_theme(part.partname, part.blob)
+    lang = doc.settings.element.find(qn("w:themeFontLang"))
+    if lang is not None:
+        lang.set(qn("w:eastAsia"), "zh-TW")
     body = doc.element.body
     for ch in list(body):
         if ch.tag != qn("w:sectPr"):
@@ -489,6 +511,35 @@ def add_para(doc, style, src_el, src_doc, drop_bold, flags, text=None):
 
 # ---------------- 表格 ----------------
 
+def unwrap_runs(p, flags):
+    """取出超連結、內容控制項、智慧標籤等外層標記裡的文字，才能一起清除原字級。"""
+    wrapped = [c for c in p if c.tag in CONTAINERS]
+    while wrapped:
+        for c in wrapped:
+            if c.tag == qn("w:hyperlink"):
+                flags.add("超連結已轉為純文字")
+            inner = c.find(qn("w:sdtContent")) if c.tag == qn("w:sdt") else c
+            for child in list(inner if inner is not None else []):
+                c.addprevious(child)
+            p.remove(c)
+        wrapped = [c for c in p if c.tag in CONTAINERS]
+
+
+def format_cell(tc, is_head, flags):
+    """每一段都套用表格標題／表格內文樣式（12 號、段後 0 行）並清除原字級與段距，巢狀表格裡的文字也一併處理。"""
+    for p in tc.findall(qn("w:p")):
+        pPr = p.find(qn("w:pPr"))
+        if pPr is not None:
+            p.remove(pPr)
+        p.insert(0, parse_xml(f'<w:pPr {nsdecls("w")}><w:pStyle w:val="{"tblhead" if is_head else "tblbody"}"/></w:pPr>'))
+        unwrap_runs(p, flags)
+        for r in p.findall(qn("w:r")):
+            p.replace(r, clean_run(r, drop_bold=is_head))
+    for inner in tc.findall(qn("w:tbl")):
+        for cell in inner.findall(qn("w:tr") + "/" + qn("w:tc")):
+            format_cell(cell, False, flags)
+
+
 def format_table(tbl, header_rows, doc, src_doc, flags):
     tbl = copy.deepcopy(tbl)
     if tbl.findall(".//" + qn("w:tbl")):
@@ -542,18 +593,7 @@ def format_table(tbl, header_rows, doc, src_doc, flags):
             if is_head:
                 tcPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{TABLE_HEADER_FILL}"/>'))
             tcPr.append(parse_xml(f'<w:vAlign {nsdecls("w")} w:val="center"/>'))
-            for p in tc.findall(qn("w:p")):
-                pPr = p.find(qn("w:pPr"))
-                if pPr is not None:
-                    p.remove(pPr)
-                p.insert(0, parse_xml(f'<w:pPr {nsdecls("w")}><w:pStyle w:val="{"tblhead" if is_head else "tblbody"}"/></w:pPr>'))
-                for r in p.findall(qn("w:r")):
-                    p.replace(r, clean_run(r, drop_bold=is_head))
-                for h in p.findall(qn("w:hyperlink")):
-                    for r in h.findall(qn("w:r")):
-                        h.addprevious(clean_run(r, drop_bold=is_head))
-                    p.remove(h)
-                    flags.add("超連結已轉為純文字")
+            format_cell(tc, is_head, flags)
     fix_media(tbl, src_doc, doc, flags)
     # 修正 python-docx 新增樣式的 styleId（tblhead/tblbody）
     return tbl

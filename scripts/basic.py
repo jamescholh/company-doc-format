@@ -180,7 +180,7 @@ def generate(ex, lb, out_path):
     fmt.run_checks(lb["doc_type"], ordered, {})
     with ZipFile(out_path, "x", compression=ZIP_DEFLATED) as output:
         for k, data in files.items():
-            output.writestr(k, data)
+            output.writestr(k, fmt.fix_theme(k, data))
     report = Path(out_path).with_name(Path(out_path).stem + "_檢查報告.md")
     with report.open("x", encoding="utf-8") as f:
         f.write("# 基本模式排版檢查\n\n")

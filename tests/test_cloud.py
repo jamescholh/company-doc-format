@@ -1,6 +1,7 @@
 """Run from repository root with python -B -m unittest discover -s tests, then repeat with -B -S."""
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -189,6 +190,71 @@ class CloudTests(unittest.TestCase):
                 out.writestr(key, blob)
         r, _ = self.run_both(src)
         self.assertEqual((r["paragraphs"], r["tables"]), (28, 1))
+
+    def test_theme_fonts_follow_spec(self):
+        """主題字型也要是規範字型，之後在 Word 編輯時才不會變回新細明體。"""
+        _, r = self.run_both(self.src)
+        with ZipFile(r["docx"]) as z:
+            theme, settings = z.read("word/theme/theme1.xml").decode(), z.read("word/settings.xml").decode()
+        ET.fromstring(theme)
+        for kind in ("major", "minor"):
+            fonts = re.search(rf"<a:{kind}Font>.*?</a:{kind}Font>", theme, re.S)[0]
+            self.assertIn('<a:latin typeface="Times New Roman"', fonts)
+            self.assertIn('<a:ea typeface="標楷體"', fonts)
+            self.assertIn('script="Hant" typeface="標楷體"', fonts)
+        self.assertNotIn("新細明體", theme)
+        self.assertRegex(settings, r'<w:themeFontLang [^>]*w:eastAsia="zh-TW"')
+
+    def test_table_text_is_uniform(self):
+        """原稿字級、段距不一時，表格文字一律由樣式決定（12 號、段後 0 行），兩種模式一致。"""
+        def cell(*texts):
+            return "<w:tc><w:tcPr/>" + "".join(
+                f'<w:p><w:pPr><w:spacing w:after="120" w:afterLines="50"/></w:pPr><w:r><w:rPr><w:sz w:val="20"/>'
+                f"</w:rPr><w:t>{t}</w:t></w:r></w:p>" for t in texts) + "</w:tc>"
+        rows = "".join(f"<w:tr>{c}</w:tr>" for c in (cell("標題"), cell("一", "二"), cell("一", "二", "三")))
+        xml = f'<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="9638"/></w:tblGrid>{rows}</w:tbl>'.encode()
+        src = self.root/"cells.docx"
+        with ZipFile(basic.TEMPLATE) as z, ZipFile(src, "w") as out:
+            for key in z.namelist():
+                blob = z.read(key)
+                if key == "word/document.xml":
+                    blob = re.sub(rb"<w:tbl>.*?</w:tbl>", xml, blob, count=1, flags=re.S)
+                out.writestr(key, blob)
+        _, r = self.run_both(src)
+        with ZipFile(r["docx"]) as z:
+            text, styles = z.read("word/document.xml").decode(), z.read("word/styles.xml").decode()
+        table = re.search(r"<w:tbl>.*?</w:tbl>", text, re.S)[0]
+        self.assertEqual(re.findall(r'<w:pStyle w:val="(\w+)"', table), ["tblhead"] + ["tblbody"]*5)
+        self.assertNotIn("<w:sz ", table)
+        self.assertNotIn("<w:spacing ", table)
+        for sid in ("tblhead", "tblbody"):
+            style = re.search(rf'<w:style [^>]*w:styleId="{sid}".*?</w:style>', styles, re.S)[0]
+            self.assertIn('w:afterLines="0"', style)
+            self.assertIn('<w:sz w:val="24"', style)
+
+    @unittest.skipUnless(build.Document, "巢狀表格需要 python-docx")
+    def test_wrapped_and_nested_table_text(self):
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.shared import Pt
+        doc = Document()
+        for line in BASE.splitlines():
+            doc.add_paragraph(line)
+        t = doc.add_table(3, 1)
+        t.cell(0, 0).text = "標題"
+        run = t.cell(1, 0).paragraphs[0].add_run("智慧標籤")
+        run.font.size = Pt(10)
+        tag = OxmlElement("w:smartTag")
+        run._r.addprevious(tag)
+        tag.append(run._r)
+        run = t.cell(2, 0).add_table(1, 1).cell(0, 0).paragraphs[0].add_run("巢狀")
+        run.font.size = Pt(10)
+        src = self.root/"wrapped.docx"
+        doc.save(src)
+        _, r = self.run_both(src)
+        table = Document(r["docx"]).tables[0]._tbl
+        self.assertEqual(table.xpath(".//w:sz"), [])
+        self.assertEqual({p.xpath("string(w:pPr/w:pStyle/@w:val)") for p in table.xpath(".//w:p")}, {"tblhead", "tblbody"})
 
     @unittest.skipUnless(HAS_OFFICE, "需要 LibreOffice、python-docx 和 pypdf")
     def test_pages_from_libreoffice(self):
