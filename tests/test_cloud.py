@@ -507,7 +507,8 @@ class CloudTests(unittest.TestCase):
     # ---- 原稿自己的階層、分頁與封面 ----
 
     def report(self, name="report.docx"):
-        """有封面、過期的目錄、會議紀錄與手動分頁的報告。目錄「貳」的連結跑到「一、範圍」，「一、範圍」還沒進目錄。"""
+        """有封面、過期的目錄、會議紀錄與手動分頁的報告。目錄「貳」的連結跑到「一、範圍」，「一、範圍」還沒進目錄，
+        「一、紀錄」在目錄裡還是舊文字。"""
         def p(text="", style="", props="", run="", mark="", page=False):
             style = f'<w:pStyle w:val="{style}"/>' if style else ""
             mark = "".join(f'<w:bookmarkStart w:id="{m}" w:name="_Toc{m}"/><w:bookmarkEnd w:id="{m}"/>' for m in mark)
@@ -520,7 +521,7 @@ class CloudTests(unittest.TestCase):
         big, center, top = '<w:b/><w:sz w:val="28"/>', '<w:jc w:val="center"/>', "<w:pageBreakBefore/>"
         body = "".join((
             p("示範單位", props=center, run=big), p("期末報告", props=center, run=big), p(page=True),
-            "<w:sdt><w:sdtContent>", entry(1, "壹、", "目的", 1), entry(1, "貳、", "附錄", 2), entry(2, "一、", "紀錄", 3), "</w:sdtContent></w:sdt>",
+            "<w:sdt><w:sdtContent>", entry(1, "壹、", "目的", 1), entry(1, "貳、", "附錄", 2), entry(2, "一、", "會議記錄", 3), "</w:sdtContent></w:sdt>",
             p("壹、目的", "Big1", top, mark="1"), p("一、範圍", "Big2", mark="2"), p("說明文字。"),
             p("貳、附錄", "Big1", top), p("一、紀錄", "Big2", mark="3"), p(page=True),
             p("第一次會議紀錄", props=center, run=big), p("壹、主席致詞"), p("第二單元 專家名單"), p("1. 甲案"), p("2. 乙案"),
@@ -552,6 +553,7 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(r["need_confirm"], 0)
         self.assertTrue(any("照原稿的目錄，共 4 個標題" in n for n in r["notes"]))
         self.assertTrue(any("少了 1 個標題（P5）" in n for n in r["notes"]))
+        self.assertTrue(any("舊的標題文字：P8" in n for n in r["notes"]))
         rows = {build.para_text(p): p for p in self.xml(res).iter(W+"p")}
         number = "" if build.Document else "壹、"
         self.assertEqual(track.style_id(rows[number + "主席致詞"]), "body1")

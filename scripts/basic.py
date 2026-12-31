@@ -100,7 +100,8 @@ def plain(text):
 def structure(data):
     """讀出原稿自己的階層、分頁與封面，排版時以這些為準，不用編號猜。回傳：
     levels   {段落索引: 大綱階層 0～8}。有目錄時逐條對照目錄，其餘看大綱階層；兩者都沒有時是 None
-    contents 目錄的標題數，missing 目錄有、內文找不到的條數，stale 內文有、目錄沒有的標題索引
+    contents 目錄的標題數，missing 目錄有、內文找不到的條數，stale 內文有、目錄沒有的標題索引，
+             renamed 內文已改字、目錄還是舊文字的標題索引
     breaks   {段落索引: "before"（段落前分頁）或 "only"（只有分頁符號的空白段落）}，sections 換頁的分節數
     cover    封面的段落與表格總數，從文件開頭算起
     tops     原稿從新的一頁開始的段落索引
@@ -154,7 +155,7 @@ def structure(data):
             waiting, n = [], n + 1
     entries = [p for p in body.iter(W+"p") if re.match(r"toc \d$", names.get(style(p), ""))]
     inside = set(map(id, entries))
-    found, missing, last = {}, 0, -1
+    found, missing, renamed, last = {}, 0, [], -1
     for p in entries:
         parts = fmt.para_text(p).split("\t")
         text = plain("".join(parts[:-1] if len(parts) > 1 else parts))
@@ -166,6 +167,10 @@ def structure(data):
         if at is None:
             same = [i for i, t in enumerate(texts) if plain(t) == text and id(paragraphs[i]) not in inside and i not in found]
             at = next((i for i in same if i in levels and i > last), next((i for i in same if i > last), None))
+        if at is None:
+            at = next((marks[a] for a in links if a in marks and marks[a] not in found
+                       and levels.get(marks[a]) == int(names[style(p)][4]) - 1), None)
+            renamed += [at] if at is not None else []
         if at is None:
             missing += 1
             continue
@@ -190,7 +195,7 @@ def structure(data):
             heads[t] = 0
         elif marked and marked[0]:
             heads[t] = marked.index(False) if False in marked else 1
-    return dict(tops=tops, align=align, heads=heads, levels=known_levels, contents=len(found), missing=missing, stale=stale, breaks=breaks,
+    return dict(tops=tops, align=align, heads=heads, levels=known_levels, contents=len(found), missing=missing, stale=stale, renamed=renamed, breaks=breaks,
                 # 原稿已有的換頁分節會保留，估算頁數時要算進去
                 sections=sum((s.find(W+"type") is None or s.find(W+"type").get(W+"val") != "continuous")
                              for s in list(body.iter(W+"sectPr"))[1:]),

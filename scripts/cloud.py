@@ -387,6 +387,8 @@ def notes_for(ex, lb, tags, count_pages=False, pictures=()):
                       + (f"另有 {items} 段有編號但不是標題，當內文清單，不列入目錄。" if items else ""))
     if ex.get("stale"):
         result.append(f'原稿的目錄還沒更新，少了 {len(ex["stale"])} 個標題（{"、".join(f"P{i+1}" for i in ex["stale"][:12])}），更新目錄後會補上。')
+    if ex.get("renamed"):
+        result.append(f'原稿的目錄還是舊的標題文字：{"、".join(f"P{i+1}" for i in ex["renamed"][:12])}，更新目錄後會改正。')
     if ex.get("missing"):
         result.append(f'原稿的目錄有 {ex["missing"]} 條在內文找不到對應的標題。')
     if ex.get("cover"):
