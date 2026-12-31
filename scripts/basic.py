@@ -16,6 +16,8 @@ W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 # 段落之間的定位標記，本身沒有內容，重建時略過
 MARKERS = {W + n for n in ("bookmarkStart", "bookmarkEnd", "proofErr", "commentRangeStart", "commentRangeEnd")}
+MIN_HEADINGS = 3       # 沒有目錄時，至少有這麼多段設了大綱階層，才當成原稿已有階層
+COVER_CHARS = 60       # 封面的段落不超過這個字數
 PAGE_WORDS = re.compile(r"[第共頁附件\d\s/／,，、.:：\-－–—()（）]|page|of", re.I)   # 頁尾只有這些字詞時，視為單純的頁碼
 ET.register_namespace("w", W[1:-1])
 ET.register_namespace("r", R[1:-1])
@@ -86,9 +88,139 @@ def fixed_paragraphs(body, styles):
     return result
 
 
+def plain(text):
+    """去掉編號與空白，用來對照目錄和內文的標題。"""
+    for pat in (*fmt.STRUCT_RE.values(), *fmt.ANY_PREFIX):
+        if pat.match(text):
+            text = pat.sub("", text, count=1)
+            break
+    return re.sub(r"\s", "", text)
+
+
+def structure(data):
+    """讀出原稿自己的階層、分頁與封面，排版時以這些為準，不用編號猜。回傳：
+    levels   {段落索引: 大綱階層 0～8}。有目錄時逐條對照目錄，其餘看大綱階層；兩者都沒有時是 None
+    contents 目錄的標題數，missing 目錄有、內文找不到的條數，stale 內文有、目錄沒有的標題索引
+    breaks   {段落索引: "before"（段落前分頁）或 "only"（只有分頁符號的空白段落）}，sections 換頁的分節數
+    cover    封面的段落與表格總數，從文件開頭算起
+    tops     原稿從新的一頁開始的段落索引
+    align    {段落索引: "center"、"right" 或 "title"（置中的 14 號以上短句）}
+    heads    {表格索引: 標題列數}，原稿設了標題列的照原稿，第一列是圖片的是 0"""
+    with ZipFile(io.BytesIO(data)) as z:
+        body = ET.fromstring(z.read("word/document.xml")).find(W+"body")
+        styles = ET.fromstring(z.read("word/styles.xml")) if "word/styles.xml" in z.namelist() else ET.Element("none")
+    known = {s.get(W+"styleId"): s for s in styles.findall(W+"style")}
+    names = {i: (s.find(W+"name").get(W+"val") or "").lower() for i, s in known.items() if s.find(W+"name") is not None}
+    default = next((i for i, s in known.items() if s.get(W+"type") == "paragraph" and s.get(W+"default") in ("1", "true", "on")), None)
+
+    def style(p):
+        s = p.find(f"{W}pPr/{W}pStyle")
+        return s.get(W+"val") if s is not None else None
+
+    def setting(p, name, group="pPr"):
+        """段落直接設定的值，沒有就找樣式和上層樣式。group 是 rPr 時只看樣式的字元格式。"""
+        found, sid, seen = p.find(f"{W}pPr/{W}{name}") if group == "pPr" else None, style(p) or default, set()
+        while found is None and sid in known and sid not in seen:
+            seen.add(sid)
+            found = known[sid].find(f"{W}{group}/{W}{name}")
+            base = known[sid].find(W+"basedOn")
+            sid = base.get(W+"val") if base is not None else None
+        return None if found is None else found.get(W+"val", "1")
+    items = list(body)
+    paragraphs = [e for e in items if e.tag == W+"p"]
+    texts = [fmt.para_text(p).strip() for p in paragraphs]
+    levels, breaks, align = {}, {}, {}
+    for i, (p, text) in enumerate(zip(paragraphs, texts)):
+        level = setting(p, "outlineLvl")
+        if text and level and level.isdigit() and int(level) < 9:
+            levels[i] = int(level)
+        side = {"center": "center", "right": "right", "end": "right"}.get(setting(p, "jc"))
+        if side:
+            sizes = [r.find(f"{W}rPr/{W}sz") for r in p.iter(W+"r") if any((t.text or "").strip() for t in r.findall(W+"t"))]
+            sizes = [int(s.get(W+"val") if s is not None else setting(p, "sz", "rPr") or 0) for s in sizes]
+            align[i] = "title" if side == "center" and sizes and min(sizes) >= 2 * fmt.SIZE_TITLE and len(text) <= COVER_CHARS else side
+        before = setting(p, "pageBreakBefore") not in (None, "0", "false", "off")
+        if not text and p.find(".//"+W+"drawing") is None and (before or page_breaks(p)):
+            breaks[i] = "only"
+        elif before:
+            breaks[i] = "before"
+    # 目錄每一條都連到內文的書籤。原稿改過以後連結可能跑掉，所以文字也要相同，不同時改用文字找
+    marks, waiting, n = {}, [], 0
+    for el in items:
+        if el.tag == W+"bookmarkStart":
+            waiting.append(el.get(W+"name"))
+        if el.tag == W+"p":
+            marks.update({name: n for name in waiting + [b.get(W+"name") for b in el.iter(W+"bookmarkStart")]})
+            waiting, n = [], n + 1
+    entries = [p for p in body.iter(W+"p") if re.match(r"toc \d$", names.get(style(p), ""))]
+    inside = set(map(id, entries))
+    found, missing, last = {}, 0, -1
+    for p in entries:
+        parts = fmt.para_text(p).split("\t")
+        text = plain("".join(parts[:-1] if len(parts) > 1 else parts))
+        if not text:
+            continue
+        links = [h.get(W+"anchor") for h in p.iter(W+"hyperlink")]
+        links += [w for t in p.iter(W+"instrText") for w in re.findall(r"_Toc\w+", t.text or "")]
+        at = next((marks[a] for a in links if a in marks and plain(texts[marks[a]]) == text), None)
+        if at is None:
+            same = [i for i, t in enumerate(texts) if plain(t) == text and id(paragraphs[i]) not in inside and i not in found]
+            at = next((i for i in same if i in levels and i > last), next((i for i in same if i > last), None))
+        if at is None:
+            missing += 1
+            continue
+        found[at], last = int(names[style(p)][4]) - 1, at
+    stale = [i for i, level in levels.items() if found and i not in found and level <= max(found.values())]
+    for i, level in found.items():
+        levels.setdefault(i, level)
+    known_levels = levels if found or len(levels) >= MIN_HEADINGS else None
+    tops, fresh, i = set(), False, -1
+    for e in items:
+        i += e.tag == W+"p"
+        if e.tag == W+"p" and texts[i] and (fresh or breaks.get(i) == "before"):
+            tops.add(i)
+        if e.tag == W+"tbl" or e.tag == W+"p" and texts[i]:
+            fresh = False
+        fresh = fresh or e.tag == W+"p" and (breaks.get(i) == "only" or e.find(f"{W}pPr/{W}sectPr") is not None)
+    heads = {}
+    for t, table in enumerate(body.findall(W+"tbl")):
+        rows = table.findall(W+"tr")
+        marked = [any(h.get(W+"val") not in ("0", "false", "off") for h in r.findall(f"{W}trPr/{W}tblHeader")) for r in rows]
+        if rows and rows[0].find(".//"+W+"drawing") is not None:
+            heads[t] = 0
+        elif marked and marked[0]:
+            heads[t] = marked.index(False) if False in marked else 1
+    return dict(tops=tops, align=align, heads=heads, levels=known_levels, contents=len(found), missing=missing, stale=stale, breaks=breaks,
+                # 原稿已有的換頁分節會保留，估算頁數時要算進去
+                sections=sum((s.find(W+"type") is None or s.find(W+"type").get(W+"val") != "continuous")
+                             for s in list(body.iter(W+"sectPr"))[1:]),
+                cover=cover(items, inside, levels, breaks))
+
+
+def page_breaks(p):
+    return [b for b in p.iter(W+"br") if b.get(W+"type") == "page"]
+
+
+def cover(items, contents, levels, breaks):
+    """目錄前面自成一頁、沒有標題也沒有長段落的部分是封面，回傳段落與表格總數。沒有封面時是 0。"""
+    first = next((n for n, e in enumerate(items) if any(id(p) in contents for p in e.iter(W+"p"))), None)
+    front = [e for e in items[:first or 0] if e.tag in (W+"p", W+"tbl")]
+    if not front or any(len(fmt.para_text(e).strip()) > COVER_CHARS for e in front if e.tag == W+"p"):
+        return 0
+    paragraphs = sum(e.tag == W+"p" for e in front)
+    if any(i < paragraphs for i in levels):
+        return 0
+    tail = front[len(front) - next((n for n, e in enumerate(reversed(front)) if e.tag != W+"p" or fmt.para_text(e).strip()), len(front)):]
+    own_page = any(page_breaks(e) for e in tail) or front[-1].find(f"{W}pPr/{W}sectPr") is not None \
+        or items[first].tag == W+"p" and breaks.get(paragraphs) == "before"
+    return len(front) if own_page else 0
+
+
 def inspect(body, tags):
-    if tags.intersection({"drawing", "br", "hyperlink", "commentReference", "vMerge",
-                          "hMerge", "gridSpan", "sym", "cr", "noBreakHyphen", "softHyphen"}):
+    odd_break = [b for b in body.iter(W+"br") if b.get(W+"type") != "page"] \
+        or [p for p in body.iter(W+"p") if page_breaks(p) and fmt.para_text(p).strip()]
+    if odd_break or tags.intersection({"drawing", "hyperlink", "commentReference", "vMerge",
+                                       "hMerge", "gridSpan", "sym", "cr", "noBreakHyphen", "softHyphen"}):
         raise ValueError("基本模式不處理圖片、換行物件、連結、註解、合併儲存格或特殊符號。請用已有 python-docx 的工作階段。")
     blocks = []
     pi = ti = 0
@@ -126,10 +258,7 @@ def inspect(body, tags):
             blocks.append(dict(kind="table", t=ti, rows=len(rows), cols=len(rows[0]),
                                preview=preview, cells=rows))
             ti += 1
-    # 原稿已有的換頁分節會保留，估算頁數時要算進去
-    breaks = sum((s.find(W+"type") is None or s.find(W+"type").get(W+"val") != "continuous")
-                 for s in list(body.iter(W+"sectPr"))[1:])
-    return {"blocks": blocks, "breaks": breaks}
+    return {"blocks": blocks}
 
 
 def text_docx(text):
@@ -160,16 +289,25 @@ def pack(files, body):
     return output.getvalue()
 
 
-def paragraph(parent, style, text, in_toc=True, numbered=True):
+def paragraph(parent, style, text, outline=None, numbered=True, page=None, align=None):
+    """outline 是和樣式不同時才寫的大綱階層，page 是原稿的分頁方式。"""
     p = element(parent, "p")
     if style:
         props = element(p, "pPr")
         element(props, "pStyle", val=style)
+        if page == "before":
+            element(props, "pageBreakBefore")
         if not numbered:
             element(element(props, "numPr"), "numId", val=0)
-        if not in_toc:
-            element(props, "outlineLvl", val=9)
+        if align:
+            element(props, "ind", left=0, firstLine=0)
+            element(props, "jc", val=align)
+        if outline is not None:
+            element(props, "outlineLvl", val=outline)
     r = element(p, "r")
+    if page == "only":
+        element(r, "br", type="page")
+        return
     for j, value in enumerate(text.split("\t")):
         if j:
             element(r, "tab")
@@ -213,23 +351,35 @@ def generate(ex, lb, out_path):
     headers = {t["t"]: t["header_rows"] for t in lb["tables"]}
     level = 1
     ordered = []
+    levels, breaks = ex.get("levels"), ex.get("breaks", {})
+    base = fmt.outline_of(roles.values())
     with ZipFile(TEMPLATE) as z:
         files = {k: z.read(k) for k in z.namelist()}
+    for name, sid in [*((k, v[1]) for k, v in fmt.STRUCT.items()), *((f"h{n}", f"lvl{n}") for n in fmt.LEVELS)]:
+        files["word/styles.xml"] = re.sub(rf'(w:styleId="{sid}">(?:(?!</w:style>).)*?<w:outlineLvl w:val=")\d'.encode(),
+                                          rb"\g<1>%d" % base[name], files["word/styles.xml"], count=1, flags=re.S)
     body = ET.fromstring(files["word/document.xml"]).find(W+"body")
     # 第一節持有頁尾關聯，末節常以連結到前一節繼承。
     last_section = next(body.iter(W+"sectPr"))
     body.clear()
     for b in ex["blocks"]:
         if b["kind"] == "table":
+            if b["t"] < ex.get("cover_tables", 0):
+                continue                # 封面的表格保留原樣
             if len(body) and body[-1].tag == W+"tbl":
                 element(body, "p")      # 相鄰的表格之間留一個空白段落，否則會接成一個
             table(body, b, headers[b["t"]])
             continue
         i, text = b["i"], b["text"]
-        if not text.strip() or roles[i] == "keep":
+        if roles[i] == "keep" or not text.strip() and breaks.get(i) != "only":
             continue
         role = roles[i]
+        if not text.strip():
+            ordered.append((i, role, ""))
+            paragraph(body, "secbreak", "", page="only")
+            continue
         ordered.append((i, role, text))
+        align = None
         if role in fmt.STRUCT:
             level = 1
             style = role
@@ -243,17 +393,26 @@ def generate(ex, lb, out_path):
                     break
         else:
             style = {"group": "doctitle", "title": "doctitle", "date": "docdate",
-                     "flag": "body5"}.get(role, f"body{level}")
-        paragraph(body, style, text.lstrip(" \u3000\t"), not (role.startswith("h") and b["out_of_toc"]),
-                  i not in lb.get("unnumbered", ()))
-    pages = max(fmt.estimate_main_pages(None, ["main"], False, body=body), 1 + ex.get("breaks", 0))
+                     "flag": "body5"}.get(role)
+            if role in fmt.ITEMS:
+                level = int(role[1])    # 內文清單的編號照原稿保留
+            align = ex.get("align", {}).get(i) if role == "body" else None
+            style = "doctitle" if align == "title" else style or f"body{level}"
+            align = None if align == "title" else align
+        outline = None
+        if levels is not None and levels.get(i, 9) != base.get(role, 9):
+            outline = levels.get(i, 9)
+        elif levels is None and role.startswith("h") and b["out_of_toc"]:
+            outline = 9
+        paragraph(body, style, text.lstrip(" \u3000\t"), outline, i not in lb.get("unnumbered", ()), breaks.get(i), align)
+    pages = max(fmt.estimate_main_pages(None, ["main"], False, body=body), 1 + ex.get("sections", 0))
     if pages == 1:
         for ref in last_section.findall(W+"footerReference"):
             last_section.remove(ref)
     body.append(last_section)
     fmt.report.clear()
     fmt.comments.clear()
-    fmt.run_checks(lb["doc_type"], ordered, {})
+    fmt.run_checks(lb["doc_type"], ordered, {}, ex)
     with open(out_path, "xb") as f:
         f.write(pack(files, body))
     report = Path(out_path).with_name(Path(out_path).stem + "_檢查報告.md")

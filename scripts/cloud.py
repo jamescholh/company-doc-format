@@ -20,14 +20,14 @@ else:
     import extract
     import track
 
-VERSION = "2026-12-31e"
+VERSION = "2026-12-31f"
 HOME = Path(__file__).resolve().parent.parent
 # 技能的全部檔案，各平台都用同一份；company.json 是公司自己的設定，不在內
 FILES = ("SKILL.md", "spec-summary.md", "sample.txt", "scripts/cloud.py", "scripts/basic.py",
          "scripts/build.py", "scripts/extract.py", "scripts/track.py", "assets/style-template-v2.docx")
 ROLES = {"group": "集團或單位", "title": "文件名稱", "date": "制定／修訂日期", "body": "內文",
          "unit": "單元", "chapter": "章", "section": "節", "flag": "待判斷", "att_title": "附件標題",
-         **{f"h{i}": f"{i} 級標題" for i in range(1, 6)}}
+         **{f"h{i}": f"{i} 級標題" for i in range(1, 6)}, **{f"l{i}": f"{i} 級清單" for i in range(1, 6)}}
 NUM = "[一二三四五六七八九十百零\\d]+"
 ATT = re.compile(rf"^附件\s*({NUM})(?:[\s、.．：:]|$)")
 # 「附件一、二為…」「附件一 所列…」是內文提到附件，不是附件標題
@@ -137,9 +137,14 @@ def read_source(path):
         styles = ET.fromstring(z.read("word/styles.xml")) if "word/styles.xml" in z.namelist() else ET.Element("none")
     paragraphs = {id(p): i for i, p in enumerate(body.findall(basic.W+"p"))}
     fixed = basic.fixed_paragraphs(body, styles)
+    ex.update(basic.structure(data))
+    front = [e for e in body if e.tag in (basic.W+"p", basic.W+"tbl")][:ex["cover"]]      # 封面保留原樣
+    ex["cover_tables"] = sum(e.tag == basic.W+"tbl" for e in front)
+    fixed = fixed + [e for e in front if e.tag == basic.W+"p" and all(e is not p for p in fixed)]
     ex["fixed"] = sorted(paragraphs[id(p)] for p in fixed)
-    ex["original_images"] = ex.get("original_images", 0) - sum(1 for p in fixed for _ in p.iter(basic.W+"drawing"))
-    ex["original_tables"] = table_text(body)
+    ex["original_images"] = ex.get("original_images", 0) - sum(
+        1 for e in [*fixed, *(e for e in front if e.tag == basic.W+"tbl")] for _ in e.iter(basic.W+"drawing"))
+    ex["original_tables"] = table_text(body)[ex["cover_tables"]:]
     return ex, tags, data, original, pictures
 
 
@@ -247,23 +252,48 @@ def guess(b, n, after=None):
     return "body", "含粗體或置中" if marked else ""
 
 
+def by_source(b, role, reason, level, depth):
+    """原稿有自己的階層時，標題和層級照原稿。回傳 (判定, 說明, 是不是沒有編號的標題)。
+    level 是這一段在原稿的大綱階層，不是標題時為 None；depth 是單元、章、節佔用的層數。"""
+    numbered = role in fmt.STRUCT or role in {"h1", "h2", "h3", "h4", "h5"}
+    if role == "att_title":
+        return role, reason, False
+    if level is not None:
+        if numbered and not b.get("unnumbered"):
+            return role, "原稿的標題", False
+        return f"h{min(max(level + 1 - depth, 1), 5)}", "原稿的標題，沒有規範的編號，照原稿不加", True
+    if role in fmt.STRUCT:
+        return "body", "原稿不是標題，當內文", False
+    if numbered:
+        known = b.get("style") in extract.STYLE_ROLES or fmt.Document is None and b.get("auto_num")
+        if b.get("unnumbered"):
+            return "body", "", False
+        return (role, "照原設定不列入目錄", False) if known else ("l" + role[1], "原稿不是標題，當內文清單", False)
+    return role, "" if role == "body" and CONFIRM in reason else reason, False
+
+
 def plan(ex, changes):
     labels = dict(paragraphs=[], tables=[], attachments=[], doc_type=None)
     rows, used = [], set()
-    n, numbering = 0, fmt.Numbering()
+    levels = ex.get("levels")
+    n, numbering = 3 if ex.get("cover") else 0, fmt.Numbering()      # 有封面時，內文第一行不是文件名稱
+    by_user = {}
     labels.update(numbers={}, unnumbered=[])
     fixed = set(ex.get("fixed", ()))
     labels["paragraphs"].extend(dict(i=i, role="keep") for i in sorted(fixed))
-    blocks = [b for b in ex["blocks"] if b["kind"] == "table" or b["i"] not in fixed]
+    blocks = [b for b in ex["blocks"] if (b["t"] >= ex.get("cover_tables", 0) if b["kind"] == "table" else b["i"] not in fixed)]
     starts, rejected = attachment_starts(blocks, changes)
+    depth = len({b["guess"] for b in blocks if b["kind"] == "p" and b["guess"] in fmt.STRUCT and b["i"] in (levels or ())})
     for at, b in enumerate(blocks):
         if b["kind"] == "table":
             key = f'T{b["t"]+1}'
-            heads = int(changes.get(key, 1))
+            given = ex.get("heads", {}).get(b["t"])
+            heads = int(changes.get(key, 1 if given is None else given))
             if not 0 <= heads <= b["rows"]:
                 raise ValueError(key + " 標題列數超出範圍。")
             labels["tables"].append(dict(t=b["t"], header_rows=heads))
-            rows.append([key, " / ".join(b["preview"][:2])[:40], f"標題 {heads} 列", "請確認標題列數"])
+            rows.append([key, " / ".join(b["preview"][:2])[:40], f"標題 {heads} 列", "已修正" if key in changes else "請確認標題列數" if given is None
+                         else "照原稿的標題列" if given else "第一列是圖片，不設標題列"])
             used.add(key)
             continue
         i, text = b["i"], b["text"].strip()
@@ -272,14 +302,20 @@ def plan(ex, changes):
             n += 1
         after = next((x for x in blocks[at+1:] if x["kind"] == "table" or x["text"].strip()), None)
         role, reason = guess(b, n, after)
-        if i in starts:
+        if i in starts and levels is not None and ex["contents"] and i not in levels and i not in ex["tops"] and key not in changes:
+            role, reason = "body", CONFIRM + "目錄沒有這個附件，也不是從新的一頁開始，暫作內文"
+        elif i in starts:
             role = "att_title"
         elif i in rejected:
             role, reason = "body", CONFIRM + rejected[i]
+        bare = bool(b.get("unnumbered"))
+        if levels is not None and text and key not in changes:
+            role, reason, bare = by_source(b, role, reason, levels.get(i), depth)
         if key in changes:
-            role, reason = changes[key], "已修正"
+            role, reason, bare = changes[key], "已修正", False
             if role not in ROLES or not text:
                 raise ValueError(key + " 角色無效或該段空白。")
+            by_user[i] = role
         used.add(key)
         if role == "title" and not labels["doc_type"]:
             labels["doc_type"] = doc_type(text)
@@ -291,9 +327,11 @@ def plan(ex, changes):
             reason = ("已修正，" if key in changes else CONFIRM) + f"附件 {no} 起點，會另起一節並獨立編頁碼"
         if role in fmt.STRUCT or role == "att_title":
             numbering.reset()
-        if role.startswith("h") and b.get("unnumbered") and key not in changes:
+        if role.startswith("h") and bare:
             labels["unnumbered"].append(i)
-            reason = "原稿沒有編號，照原稿不加"
+            reason = reason if levels is not None else "原稿沒有編號，照原稿不加"
+            if b.get("auto_num") and b.get("auto_ref"):
+                labels["numbers"][i] = b["auto_ref"]
         elif role.startswith("h"):
             level = int(role[1])
             m = fmt.PREFIX[level].match(text)
@@ -309,7 +347,7 @@ def plan(ex, changes):
                 reason = "需確認，編號改變，預計為 " + expected
             elif broken:
                 reason = "需確認，編號不連續，照原稿保留"
-        if b.get("auto_num") and role not in fmt.STRUCT and not role.startswith("h"):
+        if b.get("auto_num") and role not in fmt.STRUCT and not role.startswith("h") and role not in fmt.ITEMS:
             if key not in changes and b.get("auto_ref") and role in ("flag", "body"):
                 labels["numbers"][i] = b["auto_ref"]
                 reason = "需確認，對不上規範的五級，原編號或項目符號保留"
@@ -320,6 +358,12 @@ def plan(ex, changes):
         if role != "body" or (reason and text):
             rows.append([key, text[:15], ROLES[role], reason])
         labels["paragraphs"].append(dict(i=i, role=role))
+    if levels is not None:                    # 使用者指定的判定優先於原稿的階層
+        base = fmt.outline_of(p["role"] for p in labels["paragraphs"])
+        for i, role in by_user.items():
+            levels.pop(i, None)
+            if role in base:
+                levels[i] = base[role]
     if not n and not labels["tables"]:
         raise ValueError("沒有可排版的文字或表格。")
     if not changes.keys() <= used:
@@ -336,8 +380,19 @@ def notes_for(ex, lb, tags, count_pages=False, pictures=()):
     result = []
     if fmt.Document is None:
         result.append("基本模式：表格改為等寬，編號依序遞增，不新增分章換頁。")
-    if "keptBlock" in tags or ex.get("fixed"):
-        result.append("目錄等內容保留原樣。接受所有修訂後，請在 Word 的目錄上按右鍵，選「更新功能變數」→「更新整個目錄」。")
+    levels = ex.get("levels")
+    if levels is not None:
+        items = sum(p["role"] in fmt.ITEMS for p in lb["paragraphs"])
+        result.append(("標題與層級照原稿的目錄" if ex["contents"] else "標題與層級照原稿的大綱階層") + f"，共 {len(levels)} 個標題。"
+                      + (f"另有 {items} 段有編號但不是標題，當內文清單，不列入目錄。" if items else ""))
+    if ex.get("stale"):
+        result.append(f'原稿的目錄還沒更新，少了 {len(ex["stale"])} 個標題（{"、".join(f"P{i+1}" for i in ex["stale"][:12])}），更新目錄後會補上。')
+    if ex.get("missing"):
+        result.append(f'原稿的目錄有 {ex["missing"]} 條在內文找不到對應的標題。')
+    if ex.get("cover"):
+        result.append("封面保留原樣。")
+    if "keptBlock" in tags or ex["contents"] or set(ex.get("fixed", ())) - set(range(ex.get("cover", 0))):
+        result.append("目錄的文字和頁碼保留原樣，只對齊編號。接受所有修訂後，請在 Word 的目錄上按右鍵，選「更新功能變數」→「更新整個目錄」。")
     if "tocWithoutOutline" in tags:
         result.append("這份目錄沒有設定讀取大綱階層，更新後可能抓不到標題，請刪除後重新插入「自動目錄」。")
     if "headerText" in tags:
@@ -350,8 +405,9 @@ def notes_for(ex, lb, tags, count_pages=False, pictures=()):
         result.append("橫向頁面已用修訂改成直向。")
     if lb["unnumbered"]:
         result.append(f'{len(lb["unnumbered"])} 個標題在原稿沒有編號，照原稿不加。')
-    if lb["tables"]:
-        result.append(f'{len(lb["tables"])} 個表格的標題列數由程式假設為 1 列，請核對。')
+    guessed = [f'T{t["t"]+1}' for t in lb["tables"] if t["t"] not in ex.get("heads", {})]
+    if guessed:
+        result.append(f'{len(guessed)} 個表格的標題列數由程式假設為 1 列，請核對。')
     if not lb["doc_type"]:
         result.append("文件類型未判定，略過類別用語檢查。")
     if pictures:
@@ -395,7 +451,7 @@ def check_only(ex, lb):
     fmt.report.clear()
     fmt.comments.clear()
     fmt.run_checks(lb["doc_type"], [(b["i"], role_map[b["i"]], b["text"]) for b in ex["blocks"]
-                                    if b["kind"] == "p" and b["text"].strip() and role_map[b["i"]] != "keep"], {})
+                                    if b["kind"] == "p" and b["text"].strip() and role_map[b["i"]] != "keep"], {}, ex)
     lines = ["# 段落檢查報告", "", f"文件類型：{lb['doc_type'] or '未判定'}。只檢查標題、日期與層級，不含原檔字型、縮排與實際頁數。", ""]
     lines += [f"- {loc}：{msg}" for loc, msg in fmt.report] or ["- 無"]
     return "\n".join(lines) + "\n"
@@ -420,7 +476,7 @@ def verify(data, ex, lb):
         for key in ("word/styles.xml", "word/numbering.xml", "word/document.xml"):
             root = ET.fromstring(z.read(key))
         body = root.find(basic.W+"body")
-        if body is None or len(body.findall(basic.W+"tbl")) != sum(b["kind"]=="table" for b in ex["blocks"]):
+        if body is None or len(body.findall(basic.W+"tbl")) != sum(b["kind"]=="table" for b in ex["blocks"]) - ex.get("cover_tables", 0):
             raise ValueError("Word 主體或表格數量異常。")
         if table_text(body) != ex.get("original_tables", []):
             raise ValueError("表格內文改變，未交付排版檔。")
@@ -435,7 +491,7 @@ def verify(data, ex, lb):
             role = roles[b["i"]]
             if role in fmt.STRUCT:
                 text = fmt.STRUCT_RE[role].sub("", text, count=1)
-            elif role.startswith("h"):
+            elif (role.startswith("h") or role in fmt.ITEMS and fmt.Document) and b["i"] not in lb["unnumbered"]:
                 for pat in fmt.ANY_PREFIX:
                     if pat.match(text):
                         text = pat.sub("", text, count=1)
@@ -483,7 +539,7 @@ def run(source, folder, fixes=None, check=False, estimate=False):
         clean = Path(dest).read_bytes()
         pdf = Path(result["pdf_preview"]).read_bytes() if result["pdf_preview"] and not pictures else None
         verify(clean, ex, lb)
-        output = track.track(data, clean, result.pop("kept"), fmt.comments + doubt_comments(ex["blocks"], rows), ex["fixed"], lb["numbers"])
+        output = track.track(data, clean, result.pop("kept"), fmt.comments + doubt_comments(ex["blocks"], rows), ex["fixed"], lb["numbers"], ex["cover"])
         summary = Path(result["report"]).read_bytes() + judgement(rows).encode("utf-8")
         write_docx(target, output, original, pictures)
         write_new(report, summary)

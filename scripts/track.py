@@ -25,6 +25,7 @@ DOC, STYLES, NUMBERING = "word/document.xml", "word/styles.xml", "word/numbering
 RELS = "word/_rels/document.xml.rels"
 INLINE = {W + t for t in ("hyperlink", "smartTag", "customXml", "fldSimple", "bdo", "dir")}
 REFS = {W + "headerReference", W + "footerReference"}
+KEEP_PPR = {W + t for t in ("pStyle", "pageBreakBefore", "numPr", "ind", "jc", "outlineLvl")}     # 排版結果寫在段落上的設定
 # 不屬於格式修訂範圍的子項，以及它們要放在前面或後面（依 Word 規格的順序）
 OUTSIDE = {"pPr": {W + "rPr", W + "sectPr"}, "sectPr": REFS, "rPr": {W + "ins", W + "del"}}
 ORDER = {
@@ -223,12 +224,12 @@ class Tracker:
             self.delete_text(r)
             replace(parent, r, self.mark("del", r))
 
-    def restyle(self, p, new):
-        """套用段落樣式，並清除段落標記原本的字元格式。"""
+    def restyle(self, p, new, mark=()):
+        """套用段落樣式，並清除段落標記原本的字元格式。mark 是段落標記的新格式，編號的粗體跟著它。"""
         self.set_props(p, "pPr", new)
         props = p.find(W + "pPr")
-        if props is not None and props.find(W + "rPr") is not None:
-            self.set_props(props, "rPr", [])
+        if props is not None and (mark or props.find(W + "rPr") is not None):
+            self.set_props(props, "rPr", mark, at=len(new))
 
     def mark_paragraph(self, p, tag):
         """把段落標記標成新增或刪除，接受或拒絕時整段才會消失。"""
@@ -251,10 +252,11 @@ class Tracker:
         self.cut(p, len(source) - len(result))
         old_id = style_id(clean)
         props = clean.find(W + "pPr")
-        new = [self.mapped(c) for c in props if c.tag in (W + "pStyle", W + "numPr", W + "outlineLvl")]
+        new = [self.mapped(c) for c in props if c.tag in KEEP_PPR and not (number and c.tag == W + "numPr")]
         if number:
-            new.insert(1, w("numPr", w("ilvl", val=number[1]), w("numId", val=number[0])))
-        self.restyle(p, new)
+            at = sum(c.tag in (W + "pStyle", W + "pageBreakBefore") for c in new)
+            new.insert(at, w("numPr", w("ilvl", val=number[1]), w("numId", val=number[0])))
+        self.restyle(p, new, clean.findall(f"{W}pPr/{W}rPr/*"))
         heading = old_id in self.bold_from_style
         for _, r in list(runs(p)):
             self.format_run(r, heading)
@@ -335,17 +337,27 @@ class Tracker:
             n.lower() for n in (fmt.NAME_TITLE, "表格標題", *(v[0] for v in fmt.STRUCT.values()), *map(fmt.HS, fmt.LEVELS))}}
         self.merge_numbering([s for s, _ in want], *({s.get(W + "styleId"): style_name(s) for s in r.findall(W + "style")}
                                                      for r in (clean, root)))
+        # 封面、目錄等保留原樣的內容多半用「內文」樣式，所以它的段落設定不動，只統一字型。
+        # 規範樣式把「內文」的段落設定寫在自己身上，不受原檔影響
+        same_base = normal is not None and [key(c) for c in normal.findall(f"{W}pPr/*")] == [key(c) for c in clean_normal.findall(f"{W}pPr/*")]
+        inherited = [] if normal is None or same_base else clean_normal.findall(f"{W}pPr/*")
+        odd = normal is not None and any(c.tag not in (W + "widowControl", W + "spacing") for c in normal.findall(f"{W}pPr/*"))
         for s, same in want:
+            own = s.find(W + "pPr")
+            if normal is not None and s is not clean_normal and own is not None and s.get(W + "type") == "paragraph":
+                have_tags = {c.tag for c in own}
+                own[:] = sorted([*own, *(copy.deepcopy(c) for c in inherited if c.tag not in have_tags)],
+                                key=lambda c: fmt.PPR_ORDER.get(c.tag, 99))
             if same is None:
                 new = self.mapped(s)
                 new.set(W + "styleId", self.ids[s.get(W + "styleId")])
                 for c in [c for c in new if c.tag in (W + "basedOn", W + "next", W + "link")]:
-                    if c.get(W + "val") not in taken:
+                    if c.get(W + "val") not in taken or c.tag == W + "basedOn" and odd:
                         new.remove(c)
                 root.append(new)
             elif style_name(s) != "table grid":
                 changed = False
-                for name in ("pPr", "rPr"):
+                for name in ("rPr",) if s is clean_normal else ("pPr", "rPr"):
                     old, new = same.find(W + name), s.find(W + name)
                     at = next((n for n, c in enumerate(same) if c.tag in (
                         W + "rPr", W + "tblPr", W + "trPr", W + "tcPr", W + "tblStylePr")), len(same))
@@ -354,13 +366,52 @@ class Tracker:
                     self.set_props(same, name, items, at=at)
                 base, clean_base = same.find(W + "basedOn"), s.find(W + "basedOn")
                 if changed and base is not None and clean_base is not None:
-                    base.set(W + "val", self.mapped(clean_base).get(W + "val"))
+                    if odd:
+                        same.remove(base)
+                    else:
+                        base.set(W + "val", self.mapped(clean_base).get(W + "val"))
         # 樣式庫只留規範樣式，其他樣式仍保留在文件裡
         keep = {n.lower() for n in SPEC_STYLES} | {style_name(normal) if normal is not None else "normal"}
         for s in root.findall(W + "style"):
             q = s.find(W + "qFormat")
             if q is not None and style_name(s) not in keep:
                 s.remove(q)
+        self.files[STYLES] = dump(root, ns)
+
+    def align_contents(self):
+        """目錄的編號和標題文字對齊：每一層的起點和文字位置同該級標題，頁碼一律靠右。只改有「編號＋定位點」的層級。
+        寫在目錄樣式上，在 Word 更新目錄後仍然有效。"""
+        root, ns = parse(self.files[STYLES])
+        styles = {s.get(W + "styleId"): s for s in root.findall(W + "style")}
+        level = next((int(c.get(W + "val")) for s in styles.values() if style_name(s) == fmt.HS(1)
+                      for c in s.findall(f"{W}pPr/{W}outlineLvl")), 0)       # 「壹」在第幾層
+        right = fmt.cm2tw(fmt.PAGE_W_CM - 2 * fmt.MARGIN_CM)
+        for sid, s in styles.items():
+            m = re.fullmatch(r"toc (\d)", style_name(s))
+            lv = int(m[1]) - level if m else 0
+            if lv not in fmt.LEVELS:
+                continue
+            entries = [(p, fmt.para_text(p).split("\t")) for p in self.body.iter(W + "p") if style_id(p) == sid]
+            numbers = [parts[0].strip() for _, parts in entries if len(parts) > 2]
+            if not numbers:
+                continue
+            _, _, hang, left = fmt.LEVELS[lv]
+            start = fmt.cm2tw(left)
+            text = start + fmt.cm2tw(max(hang, *(fmt.text_width(n) * 0.4233 for n in numbers)))
+            dots = w("tab", val="right", leader="dot", pos=right)
+            short = any(len(parts) == 2 and start + fmt.cm2tw(fmt.text_width(parts[0].strip()) * 0.4233) < text + 60
+                        for _, parts in entries)       # 沒有編號又很短的標題，會停在文字的定位點，這一層不改
+            if short:
+                continue
+            props = s.find(W + "pPr")
+            new = [c for c in (props if props is not None else ()) if c.tag not in (W + "tabs", W + "ind", W + "pPrChange")]
+            new += [w("tabs", w("tab", val="left", pos=text), dots), w("ind", left=text, hanging=text - start)]
+            new.sort(key=lambda c: fmt.PPR_ORDER.get(c.tag, 99))
+            at = next((n for n, c in enumerate(s) if c.tag in (W + "rPr", W + "tblPr")), len(s))
+            self.set_props(s, "pPr", new, at=at)
+            for p, _ in entries:
+                props = p.find(W + "pPr")
+                self.set_props(p, "pPr", [c for c in props if c.tag not in (W + "tabs", W + "ind", W + "rPr", W + "sectPr")])
         self.files[STYLES] = dump(root, ns)
 
     def merge_numbering(self, styles, clean_names, source_names):
@@ -451,12 +502,11 @@ class Tracker:
     # ---- 分節與頁尾 ----
 
     def section(self, old, k, first):
-        """k 是排版結果的節次。原檔自己的分節保留下來，但改成接續本頁，不影響版面。
-        基本模式不處理分章換頁，所以原檔的換頁方式照舊。"""
+        """k 是排版結果的節次。原檔自己的分節和換頁方式都照舊，新增的分節段落自己不換頁。"""
         clean = self.sections[k]
         new = [c for c in clean if c.tag not in REFS]
         if not first:
-            kind = [w("type", val="continuous")] if fmt.Document else old.findall(W + "type")
+            kind = [w("type", val="continuous")] if old is None else [copy.deepcopy(c) for c in old.findall(W + "type")]
             new = kind + [c for c in new if c.tag not in (W + "type", W + "pgNumType")]
         el = self.props("sectPr", old, new)
         owner = k
@@ -474,6 +524,7 @@ class Tracker:
         elif first and owner == k and content:
             ref = w("footerReference", type="default")
             ref.set(R + "id", self.new_footer(content))
+            self.footers_done[self.target(self.files, ref.get(R + "id"))] = owner
             el.insert(sum(c.tag in REFS for c in el), ref)
         return el
 
@@ -542,9 +593,9 @@ class Tracker:
 
     # ---- 主流程 ----
 
-    def apply(self, kept, notes, fixed=(), numbers=None):
+    def apply(self, kept, notes, fixed=(), numbers=None, cover=0):
         """kept 是排版結果依序保留的原段落編號，notes 是 [(原段落編號, 註解文字)]，fixed 是保留原樣的段落編號，
-        numbers 是 {原段落編號: 要保留的原編號}。"""
+        numbers 是 {原段落編號: 要保留的原編號}，cover 是開頭保留原樣的段落與表格總數。"""
         numbers = numbers or {}
         clean_styles = parse(self.clean[STYLES])[0]
         by_name = {style_name(s): s.get(W + "styleId") for s in clean_styles.findall(W + "style")}
@@ -571,8 +622,8 @@ class Tracker:
             n += c.tag == W + "p"
         k, first, at, spare = 0, True, 0, None          # spare：前面剛好有原檔的空白分節段落，可直接沿用
         for pos, (el, i) in enumerate(zip(items, numbered)):
-            if i in fixed:
-                pp = el.find(W + "pPr")
+            if i in fixed or pos < cover:
+                pp = el.find(W + "pPr") if el.tag == W + "p" else None
                 old = pp.find(W + "sectPr") if pp is not None else None
                 if old is not None:
                     replace(pp, old, self.section(old, k, first))
@@ -592,11 +643,11 @@ class Tracker:
                 elif last:
                     self.restyle(el, break_style)
                 elif between:
-                    self.restyle(el, [])
+                    self.restyle(el, [w("pStyle", val=self.ids["body1"])])
                 else:
                     self.mark_paragraph(el, "del")
                 continue
-            while style_id(target[at]) == break_id:
+            while target[at].find(f"{W}pPr/{W}sectPr") is not None:
                 clean = target[at]
                 at += 1
                 if spare and spare[1] == k:
@@ -637,6 +688,7 @@ class Tracker:
         end = self.body.find(W + "sectPr")
         new = self.section(end, k, first)
         replace(self.body, end, new) if end is not None else self.body.append(new)
+        self.align_contents()
         self.add_comments(notes, paragraphs)
         self.files[DOC] = dump(self.root, self.ns)
         for name in list(self.files):
@@ -763,20 +815,21 @@ def shape(el, comments):
     return out
 
 
-def looks(files):
-    """依序列出有內容的段落 [(樣式名稱, 文字)]，含表格，不含保留原樣的目錄等內容。"""
+def looks(files, cover=0):
+    """依序列出有內容的段落 [(樣式名稱, 文字)]，含表格，不含保留原樣的封面、目錄等內容。"""
     styles = ET.fromstring(files[STYLES])
     names = {s.get(W + "styleId"): style_name(s) for s in styles.findall(W + "style")}
     body = settle(ET.fromstring(files[DOC]), True).find(W + "body")
-    for el in body.findall(W + "sdt") + fixed_paragraphs(body, styles):
+    front = [e for e in body if e.tag in (W + "p", W + "tbl")][:cover]
+    for el in body.findall(W + "sdt") + front + [p for p in fixed_paragraphs(body, styles) if all(p is not e for e in front)]:
         body.remove(el)
     return [(names.get(style_id(p)), fmt.para_text(p)) for p in body.iter(W + "p") if fmt.para_text(p).strip()]
 
 
-def check(source, clean, data):
+def check(source, clean, data, cover=0):
     """全部接受要等於排版結果，全部拒絕要等於原稿，否則不交付。"""
     before, target, after = map(unpack, (source, clean, data))
-    if looks(after) != looks(target):
+    if looks(after, cover) != looks(target):
         raise ValueError("接受修訂後和排版結果不同，未交付排版檔。")
     old, new = ET.fromstring(before[DOC]), ET.fromstring(after[DOC])
     known = {e.get(W + "id") for e in old.iter(W + "commentReference")}
@@ -804,7 +857,7 @@ def blocks(body, comments):
     return result
 
 
-def track(source, clean, kept, notes=(), fixed=(), numbers=None):
-    data = Tracker(source, clean).apply(kept, notes, set(fixed), numbers)
-    check(source, clean, data)
+def track(source, clean, kept, notes=(), fixed=(), numbers=None, cover=0):
+    data = Tracker(source, clean).apply(kept, notes, set(fixed), numbers, cover)
+    check(source, clean, data, cover)
     return data

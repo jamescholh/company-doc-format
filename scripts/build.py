@@ -118,6 +118,7 @@ def cm2tw(cm):
     return int(round(cm * 1440 / 2.54))
 NUM_ID = 90
 ABS_ID = 90
+LIST_ID = 89         # 內文清單用另一份編號，不和標題混在一起計數
 report = []          # (段落位置描述, 訊息)
 comments = []        # (paragraph obj, 訊息)
 
@@ -313,12 +314,18 @@ def setup_document():
     numbering = doc.part.numbering_part.element
     absn = parse_xml(f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{ABS_ID}">'
                      f'<w:multiLevelType w:val="multilevel"/>{lvls}</w:abstractNum>')
+    items = ""
+    for lv, (fmt, txt, _, _) in LEVELS.items():        # 內文清單：字形和位置相同，不綁標題樣式
+        items += (f'<w:lvl w:ilvl="{lv - 1}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/><w:suff w:val="{LEVEL_SUFFIX[lv]}"/>'
+                  f'<w:lvlText w:val="{txt}"/><w:lvlJc w:val="left"/><w:pPr>{ind_heading(lv)}</w:pPr>'
+                  f'<w:rPr><w:rFonts w:hint="eastAsia"/></w:rPr></w:lvl>')
+    lists = parse_xml(f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{LIST_ID}">'
+                      f'<w:multiLevelType w:val="multilevel"/>{items}</w:abstractNum>')
     first_num = numbering.find(qn("w:num"))
-    if first_num is not None:
-        first_num.addprevious(absn)
-    else:
-        numbering.append(absn)
-    numbering.append(parse_xml(f'<w:num {nsdecls("w")} w:numId="{NUM_ID}"><w:abstractNumId w:val="{ABS_ID}"/></w:num>'))
+    for el in (lists, absn):
+        first_num.addprevious(el) if first_num is not None else numbering.append(el)
+    for num, abstract in ((LIST_ID, LIST_ID), (NUM_ID, ABS_ID)):
+        numbering.append(parse_xml(f'<w:num {nsdecls("w")} w:numId="{num}"><w:abstractNumId w:val="{abstract}"/></w:num>'))
     return doc
 
 # ---------------- 內容複製 ----------------
@@ -483,6 +490,17 @@ def style_of(el):
     return s.get(qn("w:val")) if s is not None else None
 
 
+ITEMS = {f"l{lv}": lv for lv in LEVELS}      # 內文清單：有編號，但原稿不是標題
+
+
+def outline_of(roles):
+    """各種標題樣式的大綱階層。只算實際出現的層級，沒有單元、章、節時「壹」是最上層。"""
+    roles = set(roles)
+    present = [k for k in STRUCT if k in roles]
+    return {**{k: present.index(k) if k in present else 0 for k in STRUCT},
+            **{f"h{lv}": len(present) + lv - 1 for lv in LEVELS}}
+
+
 def leave_out_of_toc(el, style_name, text):
     """已經套過規範標題樣式的段落照原設定，其餘依文字判斷。"""
     if style_name in {HS(lv) for lv in LEVELS}:
@@ -514,6 +532,23 @@ class Numbering:
             self.before[lower] = self.last[lower] or self.before[lower]
             self.last[lower], self.seen[lower] = 0, set()
         return number, bool(keep and not follows)
+
+
+PPR_ORDER = ("pStyle keepNext keepLines pageBreakBefore framePr widowControl numPr suppressLineNumbers pBdr shd tabs "
+             "suppressAutoHyphens kinsoku wordWrap overflowPunct topLinePunct autoSpaceDE autoSpaceDN bidi adjustRightInd "
+             "snapToGrid spacing ind contextualSpacing mirrorIndents suppressOverlap jc textDirection textAlignment "
+             "textboxTightWrap outlineLvl divId cnfStyle rPr sectPr pPrChange").split()
+PPR_ORDER = {"{%s}%s" % (_EXTRA_NS["w"], t): n for n, t in enumerate(PPR_ORDER)}
+
+
+def put(p_el, xml):
+    """把一項段落設定放進 pPr，取代原有的同一項，順序依 Word 規格。"""
+    pPr = p_el.get_or_add_pPr()
+    new = parse_xml(re.sub(r"^<([\w:]+)", rf"<\1 {nsdecls('w')}", xml, count=1))
+    for old in pPr.findall(new.tag):
+        pPr.remove(old)
+    after = next((c for c in pPr if PPR_ORDER.get(c.tag, 99) > PPR_ORDER[new.tag]), None)
+    after.addprevious(new) if after is not None else pPr.append(new)
 
 
 def norm_fmt(fmt, txt):
@@ -666,7 +701,9 @@ def loc_label(i, texts):
     return f"第 {i+1} 段「{t[:15]}{'…' if len(t) > 15 else ''}」"
 
 
-def run_checks(doc_type, ordered, flags_by_i):
+def run_checks(doc_type, ordered, flags_by_i, source=None):
+    """source 是原稿自己的階層與封面。有封面時不檢查第一行的名稱與日期。"""
+    source = source or {}
     roles = [r for _, r, _ in ordered]
     texts = {i: t for i, _, t in ordered}
     def note(i, msg):
@@ -675,11 +712,13 @@ def run_checks(doc_type, ordered, flags_by_i):
     titles = [(i, t) for i, r, t in ordered if r == "title"]
     dates = [(i, t) for i, r, t in ordered if r == "date"]
     first_i = ordered[0][0] if ordered else None
-    if not groups:
+    if source.get("cover"):
+        pass
+    elif not groups:
         note(first_i, "缺少集團名稱（應在第一行）")
     elif ordered[0][1] != "group":
         note(groups[0][0], "集團名稱不在第一行")
-    if not titles:
+    if not titles and not source.get("cover"):
         note(first_i, "缺少表單／規範名稱（應在第二行）")
     if doc_type == "規範類":
         full_name = group_name()
@@ -705,7 +744,7 @@ def run_checks(doc_type, ordered, flags_by_i):
                 note(i, "子標題前的連接號應使用全形「－」")
         if dates and ordered[-1][0] != dates[-1][0]:
             note(dates[-1][0], "一般書表的制定日期應放在表單最下方")
-    if not dates:
+    if not dates and not source.get("cover"):
         note(first_i, "缺少制定／修訂日期")
     for i, t in dates:
         for m in check_date(t):
@@ -857,7 +896,7 @@ def can_count_pages():
     return soffice_available() and any(find_spec(n) for n in ("pypdf", "PyPDF2"))
 
 
-def _wchars(text):
+def text_width(text):
     """估算文字寬度（字元）：全形 1、半形 0.5。"""
     return sum(0.5 if ord(c) < 128 else 1 for c in text)
 
@@ -882,6 +921,12 @@ def estimate_main_pages(path, kinds, chapter_newpage, *, body=None):
         if el.tag == qn("w:p"):
             ps = el.find(qn("w:pPr") + "/" + qn("w:pStyle"))
             sid = ps.get(qn("w:val")) if ps is not None else "Normal"
+            page = el.find(qn("w:pPr") + "/" + qn("w:pageBreakBefore")) is not None or any(
+                b.get(qn("w:type")) == "page" for b in el.iter(qn("w:br")))
+            if page and used:
+                pages, used = pages + 1, 0.0
+            if sid == "secbreak" and el.find(qn("w:pPr") + "/" + qn("w:sectPr")) is None:
+                continue                       # 只有分頁符號的空白段落
             if sid == "secbreak":
                 k = next(sec_kinds, "att")
                 if k == "att":
@@ -893,14 +938,14 @@ def estimate_main_pages(path, kinds, chapter_newpage, *, body=None):
             rule, val, bl, al = SPACING[kind]
             lh = line_pt * (val if rule == "auto" else 1)
             cpl = max((text_cm - indent) / 0.42, 1)
-            lines = max(1, math.ceil(_wchars(para_text(el)) / cpl))
+            lines = max(1, math.ceil(text_width(para_text(el)) / cpl))
             h = lines * lh + (bl + al) * 12   # 段距的「行」以 12 點計（與 LibreOffice 實測校準）
         elif el.tag == qn("w:tbl"):
             h = 0
             for tr in el.findall(qn("w:tr")):
                 tcs = tr.findall(qn("w:tc")) or [None]
                 cpl = max(text_cm / len(tcs) / 0.42 - 1, 1)
-                n = max([math.ceil(_wchars(para_text(tc)) / cpl) if tc is not None else 1 for tc in tcs] + [1])
+                n = max([math.ceil(text_width(para_text(tc)) / cpl) if tc is not None else 1 for tc in tcs] + [1])
                 h += n * line_pt + 4
         else:
             continue
@@ -1075,25 +1120,25 @@ def apply_struct(doc, struct_list, flags_by_i, ordered, para_obj):
         elif x is None:
             flags_by_i.setdefault(i, set()).add(f"原文沒有手打「第○{unit_word}」，已自動編為「第{int2cn(cnt[r])}{unit_word}」，請確認")
     # 大綱階層：只算實際出現的層級（沒有單元時章為第 1 層，與原第二版相同）
-    depth = {k: n for n, k in enumerate(present)}
-    for k in order:
-        ol = depth.get(k, 0)
-        doc.styles[STRUCT[k][0]].element.find(qn("w:pPr")).find(qn("w:outlineLvl")).set(qn("w:val"), str(ol))
-    for lv in LEVELS:
-        doc.styles[HS(lv)].element.find(qn("w:pPr")).find(qn("w:outlineLvl")).set(qn("w:val"), str(len(present) + lv - 1))
+    for k, level in outline_of(present).items():
+        name = STRUCT[k][0] if k in STRUCT else HS(int(k[1]))
+        doc.styles[name].element.find(qn("w:pPr")).find(qn("w:outlineLvl")).set(qn("w:val"), str(level))
     return "；".join(notes)
 
 
-def apply_restarts(doc, ordered, numbers, para_obj):
-    """標題要顯示的號碼和 Word 依序編出來的不同時（例如原稿重新從「一、」開始），從那一段起改用另一組帶起號的編號。
-    上層標題的起號一併寫入，不同軟體計數方式不同時，結果仍然一致。回傳重新起算的次數。"""
+def apply_restarts(doc, ordered, numbers, para_obj, kind="h"):
+    """要顯示的號碼和 Word 依序編出來的不同時（例如原稿重新從「一、」開始），從那一段起改用另一組帶起號的編號。
+    上層的起號一併寫入，不同軟體計數方式不同時，結果仍然一致。kind 是 h（標題）或 l（內文清單），兩者分開計數。
+    回傳重新起算的次數。"""
     numbering = doc.part.numbering_part.element
+    abstract, shift = (ABS_ID, 2) if kind == "h" else (LIST_ID, -1)
     next_num = max(int(n.get(qn("w:numId"))) for n in numbering.findall(qn("w:num"))) + 1
-    shown, current, total = [0] * 6, None, 0
+    shown, total = [0] * 6, 0
+    current = None if kind == "h" else LIST_ID            # 標題的編號已綁在樣式上，清單要逐段指定
     for i, role, _ in ordered:
-        if role in STRUCT:                 # 單元、章、節之後，各級標題自然從頭開始
+        if role in STRUCT and kind == "h":                # 單元、章、節之後，各級標題自然從頭開始
             shown, current = [0] * 6, None
-        if i not in numbers:
+        if i not in numbers or role[0] != kind:
             continue
         lv, number = int(role[1]), numbers[i]
         # 較低的層級先出現時（例如先「一、」後「壹、」），不同軟體對上一層的算法不同，也寫明起號
@@ -1102,17 +1147,22 @@ def apply_restarts(doc, ordered, numbers, para_obj):
             current, next_num, total = next_num, next_num + 1, total + (number != shown[lv] + 1)
             starts = [(k, shown[k] + 1) for k in range(1, lv)] + [(lv, number)]
             numbering.append(parse_xml(
-                f'<w:num {nsdecls("w")} w:numId="{current}"><w:abstractNumId w:val="{ABS_ID}"/>' + "".join(
-                    f'<w:lvlOverride w:ilvl="{k + 2}"><w:startOverride w:val="{v}"/></w:lvlOverride>' for k, v in starts) + "</w:num>"))
+                f'<w:num {nsdecls("w")} w:numId="{current}"><w:abstractNumId w:val="{abstract}"/>' + "".join(
+                    f'<w:lvlOverride w:ilvl="{k + shift}"><w:startOverride w:val="{v}"/></w:lvlOverride>' for k, v in starts) + "</w:num>"))
         shown[lv] = number
         shown[lv+1:] = [0] * (5 - lv)
         if current is not None:
-            pPr = para_obj[i]._p.get_or_add_pPr()
-            for old in pPr.findall(qn("w:numPr")):
-                pPr.remove(old)
-            pPr.find(qn("w:pStyle")).addnext(parse_xml(
-                f'<w:numPr {nsdecls("w")}><w:ilvl w:val="{lv + 2}"/><w:numId w:val="{current}"/></w:numPr>'))
+            put(para_obj[i]._p, f'<w:numPr><w:ilvl w:val="{lv + shift}"/><w:numId w:val="{current}"/></w:numPr>')
     return total
+
+
+def apply_outline(doc, ordered, para_obj, levels):
+    """導覽窗格與目錄裡的標題和原稿一致：每一段的大綱階層照原稿，和樣式不同時直接寫在段落上。"""
+    base = outline_of(r for _, r, _ in ordered)
+    for i, role, _ in ordered:
+        want = levels.get(i, 9)
+        if want != base.get(role, 9):
+            put(para_obj[i]._p, f'<w:outlineLvl w:val="{want}"/>')
 
 
 def int2cn(n):
@@ -1140,7 +1190,7 @@ def generate(ex, lb, out_path, *, estimate_only=False):
     para_ids = {b["i"] for b in ex["blocks"] if b["kind"] == "p"}
     table_rows = {b["t"]: b["rows"] for b in ex["blocks"] if b["kind"] == "table"}
     valid = {"body", "group", "title", "att_title", "date", "flag", "skip", "keep", *STRUCT,
-             *(f"h{i}" for i in LEVELS)}
+             *(f"h{i}" for i in LEVELS), *ITEMS}
     if (len(role_of) != len(lb.get("paragraphs", [])) or not role_of.keys() <= para_ids
             or any(r not in valid for r in role_of.values())):
         raise SystemExit("段落標註重複、超出範圍或角色不明。請重新確認。")
@@ -1164,56 +1214,83 @@ def generate(ex, lb, out_path, *, estimate_only=False):
     src_elems = [e for e in src.element.body.iterchildren() if e.tag in (qn("w:p"), qn("w:tbl"))]
     src_nums = source_numbers(src)
     styled = {s.style_id: s.name for s in src.styles}
-    numbering = Numbering()
+    numbering, items = Numbering(), Numbering()
+    levels, breaks = ex.get("levels"), ex.get("breaks", {})      # 原稿自己的階層與分頁
     unnumbered = set(lb.get("unnumbered", ()))
     cur_level = 1
     ordered, flags_by_i, para_obj, start_elements, numbers = [], {}, {}, [], {}
     starts, dropped_breaks, in_att = [], [], False
     struct_seen, since_struct = False, 0   # 是否已出現過會分節的單元／章；其後是否已有其他段落
     struct_list = []                       # [(段號, 角色, 原編號或 None)]
+
+    def replaced_break(p_el):
+        """要另起一節的單元、章、附件，前面緊接的分頁符號由分節取代，否則會多一頁空白。"""
+        before = p_el.getprevious()
+        i = next((i for i, q in para_obj.items() if q._p is before), None)
+        if i is not None and breaks.get(i) == "only":
+            before.getparent().remove(before)
+            del para_obj[i]
+            ordered[:] = [x for x in ordered if x[0] != i]
+            dropped_breaks.append(i)
     pi = ti = 0
     for el in src_elems:
         if el.tag == qn("w:p"):
             i = pi; pi += 1
             text = para_text(el)
-            has_content = bool(text.strip() or el.findall(".//" + qn("w:drawing")) or el.findall(".//" + qn("w:br")))
+            has_content = bool(text.strip() or el.findall(".//" + qn("w:drawing")))
             role = role_of.get(i, "body")
-            if role in ("skip", "keep") or (DROP_EMPTY and not has_content and role == "body"):
+            if role in ("skip", "keep"):
                 continue
-            if (CHAPTER_SECTION_BREAK and role == "body" and not text.strip()
-                    and not el.findall(".//" + qn("w:drawing")) and el.findall(".//" + qn("w:br"))):
-                dropped_breaks.append(i)   # 只有手動分頁／換行的空段落：改由分節處理
+            if breaks.get(i) == "only":        # 只有分頁符號的空白段落照原稿保留，縮到最小，不會多出空白頁
+                para_obj[i] = p = add_para(doc, "分節段落", el, src, False, set())
+                strip_prefix(p._p, 0)
+                ordered.append((i, role, ""))
+                if not el.findall(".//" + qn("w:br")):
+                    put(p._p, "<w:pageBreakBefore/>")
+                continue
+            if DROP_EMPTY and not has_content and role == "body":
                 continue
             flags = set()
             if role.startswith("h") and role[1:].isdigit():
                 lv = int(role[1:])
                 if lv > 5:
                     role = "flag"
-            if role.startswith("h"):
-                lv = int(role[1])
-                cur_level = lv
-                stripped = text
+            if role.startswith("h") or role in ITEMS:
+                heading = role not in ITEMS
+                cur_level = lv = int(role[1])
                 m = None
                 for pat in ([PREFIX[lv]] + ANY_PREFIX):
                     m = pat.match(text)
                     if m:
                         break
-                original = cn2int(m.group(1)) if m and m.re is PREFIX[lv] else None if m else src_nums.get(el)
                 numbered = i not in unnumbered
+                if not numbered:
+                    m = None                  # 沒有編號，或編號對不上規範五級，文字照原稿
+                original = cn2int(m.group(1)) if m and m.re is PREFIX[lv] else None if m else src_nums.get(el)
                 if numbered:
-                    number, broken = numbering.next(lv, original)
+                    number, broken = (numbering if heading else items).next(lv, original)
                     numbers[i] = number
-                p = add_para(doc, HS(lv), el, src, True, flags)
+                p = add_para(doc, HS(lv) if heading else BS(lv), el, src, heading, flags)
                 strip_prefix(p._p, m.end() if m else 0)
                 if not numbered:              # 原稿有標題樣式但沒有編號，照原稿不加
-                    p._p.get_or_add_pPr().append(parse_xml(f'<w:numPr {nsdecls("w")}><w:numId w:val="0"/></w:numPr>'))
-                if leave_out_of_toc(el, styled.get(style_of(el)), text[m.end():] if m else text):
-                    p._p.get_or_add_pPr().append(parse_xml(f'<w:outlineLvl {nsdecls("w")} w:val="9"/>'))
-                src_fmt = src_num_format(src, el) if numbered else None
+                    put(p._p, '<w:numPr><w:numId w:val="0"/></w:numPr>')
+                    if i not in lb.get("numbers", {}):
+                        put(p._p, f'<w:ind w:left="{cm2tw(LEVELS[lv][3])}" w:firstLine="0"/>')
+                if not heading:               # 內文清單：編號和文字的位置同該級標題，樣式是內文
+                    put(p._p, ind_heading(lv))
+                    texts = [r for r in p._p.iter(qn("w:r")) if any((t.text or "").strip() for t in r.findall(qn("w:t")))]
+                    bold = [r.find(qn("w:rPr") + "/" + qn("w:b")) for r in texts]
+                    if texts and all(b is not None and b.get(qn("w:val")) not in ("0", "false") for b in bold):
+                        put(p._p, "<w:rPr><w:b/></w:rPr>")      # 整段粗體時，編號也用粗體
+                if levels is None and heading and leave_out_of_toc(el, styled.get(style_of(el)), text[m.end():] if m else text):
+                    put(p._p, '<w:outlineLvl w:val="9"/>')
+                src_fmt = src_num_format(src, el) if numbered and heading else None
                 if src_fmt is not None and src_fmt != norm_fmt(LEVELS[lv][0], LEVELS[lv][1]):
                     flags.add(f"原 Word 自動編號字形與{lv}級規範不同，已改為「{int2label(lv, number)}」，請確認")
                 new_label = int2label(lv, number) if numbered else ""
-                if broken and numbered:
+                if not heading:
+                    pass                      # 清單的號碼照原稿，不逐段提醒
+                elif broken and numbered:
                     flags.add(f"編號不連續：照原稿保留「{new_label}」，請確認")
                 elif m and m.re is PREFIX[lv]:
                     if original != number:
@@ -1237,6 +1314,7 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                     # 第二個單元／章起分節；緊接在單元後的章不重複分節
                     if CHAPTER_SECTION_BREAK and struct_seen and since_struct and not in_att:
                         starts.append((p._p, "chapter", None))
+                        replaced_break(p._p)
                     struct_seen, since_struct = True, 0
             elif role in ("group", "title", "att_title"):
                 p = add_para(doc, NAME_TITLE, el, src, True, flags)
@@ -1246,14 +1324,22 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                 strip_prefix(p._p, 0)
             else:
                 lvl = 5 if role == "flag" else cur_level
-                p = add_para(doc, BS(lvl), el, src, False, flags)
+                side = ex.get("align", {}).get(i) if role == "body" else None      # 置中、靠右照原稿
+                p = add_para(doc, NAME_TITLE if side == "title" else BS(lvl), el, src, side == "title", flags)
                 strip_prefix(p._p, 0)
+                if side in ("center", "right") or role == "body" and not text.strip():      # 圖片也不縮排
+                    put(p._p, '<w:ind w:left="0" w:firstLine="0"/>')
+                if side in ("center", "right"):
+                    put(p._p, f'<w:jc w:val="{side}"/>')
             if i in att_starts:
                 start_elements.append(p._p)
                 starts.append((p._p, "att", att_starts[i]))
+                replaced_break(p._p)
                 in_att = True
                 cur_level = 1
                 numbering.reset()
+            if breaks.get(i) == "before":
+                put(p._p, "<w:pageBreakBefore/>")
             ordered.append((i, role, text))
             para_obj[i] = p
             if not (role in STRUCT and STRUCT[role][6]):
@@ -1262,6 +1348,8 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                 flags_by_i[i] = flags
         else:
             t = ti; ti += 1
+            if t < ex.get("cover_tables", 0):
+                continue                       # 封面的表格保留原樣
             flags = set()
             new_tbl = format_table(el, head_rows.get(t, 1), doc, src, flags)
             end = doc.element.body.find(qn("w:sectPr"))
@@ -1273,7 +1361,10 @@ def generate(ex, lb, out_path, *, estimate_only=False):
 
     struct_note = apply_struct(doc, struct_list, flags_by_i, ordered, para_obj)
     restarts = apply_restarts(doc, ordered, numbers, para_obj)
-    run_checks(doc_type, ordered, flags_by_i)
+    apply_restarts(doc, ordered, numbers, para_obj, "l")
+    if levels is not None:
+        apply_outline(doc, ordered, para_obj, levels)
+    run_checks(doc_type, ordered, flags_by_i, ex)
     kinds, infos = ["main"] + [k for _, k, _ in starts], [None] + [x for _, _, x in starts]
     if starts:
         make_sections(doc, starts)
@@ -1285,12 +1376,13 @@ def generate(ex, lb, out_path, *, estimate_only=False):
             end = end.getprevious()      # 書籤放在本文最後一段，避免 1 點的分節段落單獨落到下一頁
         add_body_end_bookmark(end)
     if dropped_breaks:
-        report.append(("全文", f"已移除 {len(dropped_breaks)} 個只有手動分頁／換行的空白段落（第 {', '.join(str(x+1) for x in dropped_breaks)} 段），章與章之間改用分節符號"))
+        report.append(("全文", f"第 {'、'.join(str(x+1) for x in dropped_breaks)} 段的分頁符號改用分節符號，一樣換到新的一頁"))
 
     set_footers(doc, kinds, infos, True)
     doc.save(out_path)
     main_pages, total, pdf = get_pages(out_path, kinds, False, estimate_only)   # 先以「接續本頁」估算
     n_ch = kinds.count("chapter")
+    main_pages = max(main_pages, 1 + ex.get("sections", 0) + bool(dropped_breaks))      # 原稿的換頁會保留
     if main_pages <= 1:
         # 單頁文件不編頁碼；章節分節維持接續本頁，不刻意換頁
         doc2 = Document(out_path)

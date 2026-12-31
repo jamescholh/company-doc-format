@@ -504,6 +504,104 @@ class CloudTests(unittest.TestCase):
         rows = [(build.para_text(p), [e.get(W+"val") for e in p.iter(W+"outlineLvl")]) for p in self.xml(res).iter(W+"p")]
         self.assertEqual(rows[-3:], [("每月檢查一次並記錄結果。", ["9"]), ("借用", []), ("服務對象：", [])])
 
+    # ---- 原稿自己的階層、分頁與封面 ----
+
+    def report(self, name="report.docx"):
+        """有封面、過期的目錄、會議紀錄與手動分頁的報告。目錄「貳」的連結跑到「一、範圍」，「一、範圍」還沒進目錄。"""
+        def p(text="", style="", props="", run="", mark="", page=False):
+            style = f'<w:pStyle w:val="{style}"/>' if style else ""
+            mark = "".join(f'<w:bookmarkStart w:id="{m}" w:name="_Toc{m}"/><w:bookmarkEnd w:id="{m}"/>' for m in mark)
+            page = '<w:br w:type="page"/>' if page else ""
+            return f"<w:p><w:pPr>{style}{props}</w:pPr>{mark}<w:r><w:rPr>{run}</w:rPr>{page}<w:t>{text}</w:t></w:r></w:p>"
+
+        def entry(level, number, text, mark, tabs='<w:tabs><w:tab w:val="left" w:pos="1440"/></w:tabs>'):
+            return (f'<w:p><w:pPr><w:pStyle w:val="Toc{level}"/>{tabs}</w:pPr><w:hyperlink w:anchor="_Toc{mark}"><w:r><w:t>{number}</w:t></w:r>'
+                    f'<w:r><w:tab/></w:r><w:r><w:t>{text}</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>9</w:t></w:r></w:hyperlink></w:p>')
+        big, center, top = '<w:b/><w:sz w:val="28"/>', '<w:jc w:val="center"/>', "<w:pageBreakBefore/>"
+        body = "".join((
+            p("示範單位", props=center, run=big), p("期末報告", props=center, run=big), p(page=True),
+            "<w:sdt><w:sdtContent>", entry(1, "壹、", "目的", 1), entry(1, "貳、", "附錄", 2), entry(2, "一、", "紀錄", 3), "</w:sdtContent></w:sdt>",
+            p("壹、目的", "Big1", top, mark="1"), p("一、範圍", "Big2", mark="2"), p("說明文字。"),
+            p("貳、附錄", "Big1", top), p("一、紀錄", "Big2", mark="3"), p(page=True),
+            p("第一次會議紀錄", props=center, run=big), p("壹、主席致詞"), p("第二單元 專家名單"), p("1. 甲案"), p("2. 乙案"),
+            p("伍、散會", run="<w:b/>"), p("（簽名處）", props='<w:jc w:val="right"/>'), p(page=True), p("附註文字。")))
+        styles = "".join(f'<w:style w:type="paragraph" w:styleId="{i}"><w:name w:val="{n}"/><w:pPr>{x}</w:pPr></w:style>' for i, n, x in (
+            ("Toc1", "toc 1", ""), ("Toc2", "toc 2", '<w:spacing w:after="100"/><w:ind w:left="240"/>'),
+            ("Big1", "大標", '<w:outlineLvl w:val="0"/>'), ("Big2", "中標", '<w:outlineLvl w:val="1"/>')))
+        with ZipFile(io.BytesIO(basic.text_docx("內容"))) as z:
+            old = re.search(rb"<w:p>.*?</w:p>", z.read("word/document.xml"), re.S)[0]
+        return self.patched(name, [("word/document.xml", old, body.encode()), ("word/styles.xml", b"</w:styles>", styles.encode() + b"</w:styles>")],
+                            basic.text_docx("內容"))
+
+    def outline(self, path):
+        """[(大綱階層, 標題文字)] 與 [(分頁方式, 分頁後的文字)]。"""
+        data = Path(path).read_bytes()
+        found = basic.structure(data)
+        with ZipFile(io.BytesIO(data)) as z:
+            texts = [basic.plain(build.para_text(p)) for p in ET.fromstring(z.read("word/document.xml")).find(W+"body").findall(W+"p")]
+        breaks = [(kind, next((t for t in texts[i:] if t), "")) for i, kind in sorted(found["breaks"].items())]
+        return [(level, texts[i]) for i, level in sorted(found["levels"].items())], breaks
+
+    def test_contents_decide_the_headings(self):
+        """原稿有目錄時，標題與層級照目錄，不用編號或「第N單元」這類字詞猜。"""
+        src = self.report()
+        r, res = self.make(src)
+        want = [(0, "目的"), (1, "範圍"), (0, "附錄"), (1, "紀錄")]
+        self.assertEqual(self.outline(src)[0], want)
+        self.assertEqual(self.outline(res["docx"])[0], want)
+        self.assertEqual(r["need_confirm"], 0)
+        self.assertTrue(any("照原稿的目錄，共 4 個標題" in n for n in r["notes"]))
+        self.assertTrue(any("少了 1 個標題（P5）" in n for n in r["notes"]))
+        rows = {build.para_text(p): p for p in self.xml(res).iter(W+"p")}
+        number = "" if build.Document else "壹、"
+        self.assertEqual(track.style_id(rows[number + "主席致詞"]), "body1")
+        self.assertEqual(track.style_id(rows["第二單元 專家名單"]), "body1")
+        self.assertEqual(track.style_id(rows["第一次會議紀錄"]), "doctitle")
+        self.assertEqual([e.get(W+"val") for e in rows["（簽名處）"].iter(W+"jc")], ["right"])
+
+    def test_page_breaks_are_kept(self):
+        """空白段落裡的分頁符號與「段落前分頁」都照原稿。"""
+        src = self.report()
+        _, res = self.make(src)
+        want = [("only", "目的"), ("before", "目的"), ("before", "附錄"), ("only", "第一次會議紀錄"), ("only", "附註文字。")]
+        self.assertEqual(self.outline(src)[1], want)
+        self.assertEqual(self.outline(res["docx"])[1], want)
+
+    def test_cover_is_kept_and_contents_are_aligned(self):
+        src = self.report()
+        r, res = self.make(src)
+        self.assertIn("封面保留原樣。", r["notes"])
+        before, after = (self.xml(dict(docx=x)).find(W+"body") for x in (src, res["docx"]))
+        self.assertEqual([track.key(p) for p in before.findall(W+"p")[:3]], [track.key(p) for p in after.findall(W+"p")[:3]])
+        styles = {s.get(W+"styleId"): s for s in self.xml(res, "word/styles.xml").findall(W+"style")}
+        for sid, left, hang in (("Toc1", 601, 601), ("Toc2", 482, 482)):
+            tabs = [(t.get(W+"val"), int(t.get(W+"pos"))) for t in styles[sid].iter(W+"tab")]
+            self.assertEqual(tabs, [("left", left), ("right", build.cm2tw(17))])
+            self.assertEqual(styles[sid].find(f"{W}pPr/{W}ind").get(W+"hanging"), str(hang))
+        self.assertEqual(list(after.find(W+"sdt").iter(W+"tabs")), [])
+        self.assertIsNone(styles["Normal"].find(f"{W}pPr/{W}pPrChange"))
+
+    @unittest.skipUnless(build.Document, "內文清單的編號需要 python-docx")
+    def test_lists_do_not_disturb_the_headings(self):
+        """會議紀錄裡的「壹、伍、」不影響標題計數，標題的編號仍由樣式自動產生。"""
+        from docx import Document
+        _, res = self.make(self.report())
+        doc = Document(res["docx"])
+        shown = build.source_numbers(doc)
+        rows = {p.text: (shown.get(p._p), p) for p in doc.paragraphs if p.text}
+        self.assertEqual([rows[t][0] for t in ("目的", "範圍", "附錄", "紀錄", "主席致詞", "甲案", "乙案", "散會")], [1, 1, 2, 1, 1, 1, 2, 5])
+        self.assertEqual([bool(rows[t][1]._p.findall(".//"+build.qn("w:numPr"))) for t in ("目的", "附錄", "主席致詞")], [False, False, True])
+        self.assertEqual(len(rows["散會"][1]._p.findall(build.qn("w:pPr")+"/"+build.qn("w:rPr")+"/"+build.qn("w:b"))), 1)
+
+    def test_header_rows_follow_the_source(self):
+        """原稿標好標題列的表格照原稿。"""
+        table = ("<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid>" + "".join(
+            f'<w:tr><w:trPr>{"<w:tblHeader/>" * (n < 2)}</w:trPr><w:tc><w:p><w:r><w:t>{n}</w:t></w:r></w:p></w:tc></w:tr>' for n in range(4)) + "</w:tbl>")
+        src = self.patched("heads.docx", [("word/document.xml", b"<w:sectPr", table.encode() + b"<w:p/><w:sectPr")], basic.text_docx(BASE))
+        r, res = self.make(src)
+        self.assertEqual(len(list(self.xml(res).iter(W+"tblHeader"))), 2)
+        self.assertFalse(any("假設" in n for n in r["notes"]))
+
     def test_contents_without_outline_is_reported(self):
         for name, code, asks in (("a", self.TOC, True), ("b", self.TOC.replace(b'1-3"', b'1-3" \\u'), False)):
             src = self.patched(name + ".docx", [("word/document.xml", b"<w:p>", code + b"<w:p>")], basic.text_docx(BASE))

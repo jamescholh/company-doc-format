@@ -4,7 +4,7 @@ import collections, io, re, sys, zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts import build as fmt, cloud, track  # noqa: E402
+from scripts import basic, build as fmt, cloud, track  # noqa: E402
 from docx import Document  # noqa: E402
 
 W = track.W
@@ -40,9 +40,29 @@ def paragraphs(doc):
     return result
 
 
+def layout(doc):
+    """(標題 [(段號, 大綱階層, 文字)], 分頁 [(段號, 方式, 後面的文字)], 封面段落與表格數)。"""
+    data = io.BytesIO()
+    doc.save(data)
+    found = basic.structure(data.getvalue())
+    texts = [basic.plain(fmt.para_text(p)) for p in doc.element.body.iterchildren(fmt.qn("w:p"))]
+    return ([(i + 1, level, texts[i]) for i, level in sorted((found["levels"] or {}).items())],
+            [(i + 1, kind, next((t for t in texts[i:] if t), "")) for i, kind in sorted(found["breaks"].items())], found["cover"])
+
+
+def compare(name, old, new):
+    """依序比對，只列出原稿的段號。"""
+    differ = [x[0] for x, y in zip(old, new) if x[1:] != y[1:]]
+    print(f"{name}：原稿 {len(old)}，成品 {len(new)}，不同 {len(differ) + abs(len(old) - len(new))}", differ[:20] or "")
+
+
 def main(src, out):
     files, after = load(out, True)
     before = load(src)[1]
+    (levels, breaks, cover), (new_levels, new_breaks, new_cover) = layout(before), layout(after)
+    compare("標題與層級", levels, new_levels)
+    compare("分頁", breaks, new_breaks)
+    print(f"封面的段落與表格：原稿 {cover}，成品 {new_cover}")
     a, b = paragraphs(before), paragraphs(after)
     print(f"有文字的段落：原稿 {len(a)}，成品 {len(b)}")
     print("文字不同的段落：", sum(x[2] != y[2] for x, y in zip(a, b)))
