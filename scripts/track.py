@@ -12,10 +12,10 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 if __package__:
     from . import build as fmt
-    from .basic import W, R
+    from .basic import W, R, fixed_paragraphs
 else:
     import build as fmt
-    from basic import W, R
+    from basic import W, R, fixed_paragraphs
 
 AUTHOR = "公司文件排版"        # 修訂作者，在 Word 的「校閱」可依作者篩選
 SPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -155,8 +155,8 @@ class Tracker:
 
     def format_run(self, r, drop_bold):
         old = r.find(W + "rPr")
-        if old is None:
-            return
+        if old is None or any(c.tag in (W + "footnoteReference", W + "endnoteReference") for c in r):
+            return                                      # 註腳編號要留著上標
         bold = (W + "b", W + "bCs")
         self.set_props(r, "rPr", [
             c for c in old if c.tag in fmt.KEEP_RPR and not (drop_bold and c.tag in bold)
@@ -367,7 +367,7 @@ class Tracker:
 
         def ident(tag, attr):
             return [int(e.get(W + attr)) for e in root.findall(W + tag)]
-        self.nums, abstracts, reused = {}, {}, {}
+        self.nums, abstracts, reused, taken = {}, {}, {}, set()
         for num in clean.findall(W + "num"):
             if num.get(W + "numId") not in used:
                 continue
@@ -394,9 +394,16 @@ class Tracker:
                 self.nums[old] = reused[ref]
                 continue
             num = copy.deepcopy(num)
+            num.find(W + "abstractNumId").set(W + "val", abstracts[ref])
+            same = next((n for n in root.findall(W + "num") if n.get(W + "numId") not in taken
+                         and list(map(key, n)) == list(map(key, num))), None)
+            if same is not None:
+                self.nums[old] = same.get(W + "numId")
+                taken.add(self.nums[old])
+                continue
             self.nums[old] = str(max(ident("num", "numId"), default=0) + 1)
             num.set(W + "numId", self.nums[old])
-            num.find(W + "abstractNumId").set(W + "val", abstracts[ref])
+            taken.add(self.nums[old])
             root.insert(next((n for n, c in enumerate(root) if c.tag == W + "numIdMacAtCleanup"), len(root)), num)
         self.files[NUMBERING] = dump(root, ns)
 
@@ -520,8 +527,8 @@ class Tracker:
 
     # ---- 主流程 ----
 
-    def apply(self, kept, notes):
-        """kept 是排版結果依序保留的原段落編號，notes 是 [(原段落編號, 註解文字)]。"""
+    def apply(self, kept, notes, fixed=()):
+        """kept 是排版結果依序保留的原段落編號，notes 是 [(原段落編號, 註解文字)]，fixed 是保留原樣的段落編號。"""
         clean_styles = parse(self.clean[STYLES])[0]
         by_name = {style_name(s): s.get(W + "styleId") for s in clean_styles.findall(W + "style")}
         self.footer_id = by_name.get("footer", "Footer")
@@ -547,6 +554,14 @@ class Tracker:
             n += c.tag == W + "p"
         k, first, at, spare = 0, True, 0, None          # spare：前面剛好有原檔的空白分節段落，可直接沿用
         for pos, (el, i) in enumerate(zip(items, numbered)):
+            if i in fixed:
+                pp = el.find(W + "pPr")
+                old = pp.find(W + "sectPr") if pp is not None else None
+                if old is not None:
+                    replace(pp, old, self.section(old, k, first))
+                    first = False
+                spare = None
+                continue
             if i is not None and i not in kept:
                 old = el.find(f"{W}pPr/{W}sectPr")
                 last = pos == len(items) - 1
@@ -732,10 +747,13 @@ def shape(el, comments):
 
 
 def looks(files):
-    """依序列出有內容的段落 [(樣式名稱, 文字)]，含表格。"""
-    names = {s.get(W + "styleId"): style_name(s) for s in ET.fromstring(files[STYLES]).findall(W + "style")}
-    root = settle(ET.fromstring(files[DOC]), True)
-    return [(names.get(style_id(p)), fmt.para_text(p)) for p in root.iter(W + "p") if fmt.para_text(p).strip()]
+    """依序列出有內容的段落 [(樣式名稱, 文字)]，含表格，不含保留原樣的目錄等內容。"""
+    styles = ET.fromstring(files[STYLES])
+    names = {s.get(W + "styleId"): style_name(s) for s in styles.findall(W + "style")}
+    body = settle(ET.fromstring(files[DOC]), True).find(W + "body")
+    for el in body.findall(W + "sdt") + fixed_paragraphs(body, styles):
+        body.remove(el)
+    return [(names.get(style_id(p)), fmt.para_text(p)) for p in body.iter(W + "p") if fmt.para_text(p).strip()]
 
 
 def check(source, clean, data):
@@ -750,7 +768,7 @@ def check(source, clean, data):
         raise ValueError("拒絕修訂後和原稿不同，未交付排版檔。")
 
 
-def track(source, clean, kept, notes=()):
-    data = Tracker(source, clean).apply(kept, notes)
+def track(source, clean, kept, notes=(), fixed=()):
+    data = Tracker(source, clean).apply(kept, notes, set(fixed))
     check(source, clean, data)
     return data

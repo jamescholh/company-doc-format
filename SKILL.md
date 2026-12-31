@@ -21,7 +21,7 @@ python3 -B scripts/cloud.py "來源.docx" "輸出目錄"
 
 若只有 Python 筆記本，將技能根目錄加入 Python 匯入路徑後執行 `from scripts.cloud import run`，再呼叫 `run(原檔路徑, 輸出目錄)`。
 
-**不用先問使用者，直接排版並交付。** 輸出的 Word 檔以原檔為底，每一處改動都是追蹤修訂，使用者不要的可以在 Word 拒絕。拿不準的判定和用語問題會標成 Word 註解。
+**不用先問使用者，直接排版並交付。** 輸出的 Word 檔以原檔為底，每一處改動都是追蹤修訂，使用者不要的可以在 Word 拒絕。拿不準的判定和用語問題會標成 Word 註解。Word 自動編號依格式對應層級，號碼照原稿。目錄、頁首、註腳、圖片和超連結保留原樣。
 
 - 使用者只要檢查時，附加 `--check`（筆記本用 `check=True`），只交付檢查報告。
 - 使用者指出判定錯誤時，用新的輸出目錄重跑，附加 `--fix P4=h2 --fix T1=2`（筆記本用 `fixes={"P4":"h2","T1":"2"}`），並沿用之前仍有效的修正。P 是原稿段落編號，空白段落也算，T 是表格編號，都從 1 起算，T 的值是標題列數。段落可用 group、title、date、unit、chapter、section、h1～h5、body、flag、att_title。超過五級或無法判斷時用 flag，暫作五級內文。不得自行刪段或改寫用語。
@@ -32,12 +32,12 @@ python3 -B scripts/cloud.py "來源.docx" "輸出目錄"
 
 僅在 verified 為 true 且檔案可下載時交付 docx 和 report，pdf_preview 有值時一併交付，它是全部接受後的樣子。回覆保持簡短，說明：
 
-1. need_confirm 是拿不準的段落數，大於 0 時依 rows 列出段號、判定和理由，最多 24 筆，其餘請看報告。issues 是用語與編號問題數。兩者在 Word 裡都有註解。
+1. need_confirm 是拿不準的段落數，大於 0 時先用 reasons 說明各種原因的段落數，再依 rows 列出段號、判定和理由，最多 24 筆，其餘請看報告。issues 是用語與編號問題數。兩者在 Word 裡都有註解。
 2. notes 的重點，以及頁數。degraded 有值時，說明頁數是粗估，接近一頁時頁碼可能判斷錯誤。
 3. 在 Word 的「校閱」接受或拒絕：確認沒問題就選「接受所有變更」，不要的個別拒絕。定稿前也要刪除註解。
 4. 結尾附上 version。
 
-verified 表示程式已核對「全部接受等於排版結果、全部拒絕等於原稿」，未驗證 Microsoft Word 實際呈現。請用 Word 核對字型、編號、分頁和頁尾，有附件時更新欄位。格式細節可查 `spec-summary.md`。
+verified 表示程式已核對「全部接受等於排版結果、全部拒絕等於原稿」，未驗證 Microsoft Word 實際呈現。請用 Word 核對字型、編號、分頁和頁尾，有目錄或附件時更新功能變數。格式細節可查 `spec-summary.md`。
 
 ## 無法執行程式
 

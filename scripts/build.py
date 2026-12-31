@@ -471,10 +471,17 @@ def int2label(level, n):
             4: f"{n}.", 5: f"({n})"}[level]
 
 
+def next_number(counters, level, original):
+    """算出這個標題的號碼並更新計數。原稿從 1 重新編號時照原稿，其餘依序遞增。"""
+    counters[level] = 1 if original == 1 and Document is not None else counters[level] + 1
+    counters[level+1:] = [0] * (len(counters) - level - 1)
+    return counters[level]
+
+
 def norm_fmt(fmt, txt):
     """編號格式正規化：忽略全半形括號、層級數字，只比字形種類與樣式。"""
     txt = re.sub(r"%\d", "%", txt).replace("（", "(").replace("）", ")").replace("．", ".")
-    return (fmt, txt)
+    return ("taiwaneseCountingThousand" if fmt.startswith(("chineseCounting", "taiwaneseCounting")) else fmt, txt)
 
 
 def src_num_format(src_doc, p_el):
@@ -1039,6 +1046,35 @@ def apply_struct(doc, struct_list, flags_by_i, ordered, para_obj):
     return "；".join(notes)
 
 
+def apply_restarts(doc, ordered, numbers, para_obj):
+    """標題要顯示的號碼和 Word 依序編出來的不同時（例如原稿重新從「一、」開始），從那一段起改用另一組帶起號的編號。
+    上層標題的起號一併寫入，不同軟體計數方式不同時，結果仍然一致。回傳重新起算的次數。"""
+    numbering = doc.part.numbering_part.element
+    next_num = max(int(n.get(qn("w:numId"))) for n in numbering.findall(qn("w:num"))) + 1
+    shown, current, total = [0] * 6, None, 0
+    for i, role, _ in ordered:
+        if role in STRUCT:                 # 單元、章、節之後，各級標題自然從頭開始
+            shown, current = [0] * 6, None
+        if i not in numbers:
+            continue
+        lv, number = int(role[1]), numbers[i]
+        if number != shown[lv] + 1:
+            current, next_num, total = next_num, next_num + 1, total + 1
+            starts = [(k, shown[k] + 1) for k in range(1, lv)] + [(lv, number)]
+            numbering.append(parse_xml(
+                f'<w:num {nsdecls("w")} w:numId="{current}"><w:abstractNumId w:val="{ABS_ID}"/>' + "".join(
+                    f'<w:lvlOverride w:ilvl="{k + 2}"><w:startOverride w:val="{v}"/></w:lvlOverride>' for k, v in starts) + "</w:num>"))
+        shown[lv] = number
+        shown[lv+1:] = [0] * (5 - lv)
+        if current is not None:
+            pPr = para_obj[i]._p.get_or_add_pPr()
+            for old in pPr.findall(qn("w:numPr")):
+                pPr.remove(old)
+            pPr.find(qn("w:pStyle")).addnext(parse_xml(
+                f'<w:numPr {nsdecls("w")}><w:ilvl w:val="{lv + 2}"/><w:numId w:val="{current}"/></w:numPr>'))
+    return total
+
+
 def int2cn(n):
     d = "零一二三四五六七八九"
     if n < 10: return d[n]
@@ -1063,7 +1099,7 @@ def generate(ex, lb, out_path, *, estimate_only=False):
 
     para_ids = {b["i"] for b in ex["blocks"] if b["kind"] == "p"}
     table_rows = {b["t"]: b["rows"] for b in ex["blocks"] if b["kind"] == "table"}
-    valid = {"body", "group", "title", "att_title", "date", "flag", "skip", *STRUCT,
+    valid = {"body", "group", "title", "att_title", "date", "flag", "skip", "keep", *STRUCT,
              *(f"h{i}" for i in LEVELS)}
     if (len(role_of) != len(lb.get("paragraphs", [])) or not role_of.keys() <= para_ids
             or any(r not in valid for r in role_of.values())):
@@ -1089,7 +1125,7 @@ def generate(ex, lb, out_path, *, estimate_only=False):
     src_nums = source_numbers(src)
     counters = [0] * 6
     cur_level = 1
-    ordered, flags_by_i, para_obj, start_elements = [], {}, {}, []
+    ordered, flags_by_i, para_obj, start_elements, numbers = [], {}, {}, [], {}
     starts, dropped_breaks, in_att = [], [], False
     struct_seen, since_struct = False, 0   # 是否已出現過會分節的單元／章；其後是否已有其他段落
     struct_list = []                       # [(段號, 角色, 原編號或 None)]
@@ -1100,7 +1136,7 @@ def generate(ex, lb, out_path, *, estimate_only=False):
             text = para_text(el)
             has_content = bool(text.strip() or el.findall(".//" + qn("w:drawing")) or el.findall(".//" + qn("w:br")))
             role = role_of.get(i, "body")
-            if role == "skip" or (DROP_EMPTY and not has_content and role == "body"):
+            if role in ("skip", "keep") or (DROP_EMPTY and not has_content and role == "body"):
                 continue
             if (CHAPTER_SECTION_BREAK and role == "body" and not text.strip()
                     and not el.findall(".//" + qn("w:drawing")) and el.findall(".//" + qn("w:br"))):
@@ -1114,26 +1150,27 @@ def generate(ex, lb, out_path, *, estimate_only=False):
             if role.startswith("h"):
                 lv = int(role[1])
                 cur_level = lv
-                counters[lv] += 1
-                for k in range(lv + 1, 6):
-                    counters[k] = 0
                 stripped = text
                 m = None
                 for pat in ([PREFIX[lv]] + ANY_PREFIX):
                     m = pat.match(text)
                     if m:
                         break
+                original = cn2int(m.group(1)) if m and m.re is PREFIX[lv] else None if m else src_nums.get(el)
+                number = numbers[i] = next_number(counters, lv, original)
                 p = add_para(doc, HS(lv), el, src, True, flags)
                 strip_prefix(p._p, m.end() if m else 0)
                 src_fmt = src_num_format(src, el)
                 if src_fmt is not None and src_fmt != norm_fmt(LEVELS[lv][0], LEVELS[lv][1]):
-                    flags.add(f"原 Word 自動編號字形與{lv}級規範不同，已改為「{int2label(lv, counters[lv])}」，請確認")
-                new_label = int2label(lv, counters[lv])
+                    flags.add(f"原 Word 自動編號字形與{lv}級規範不同，已改為「{int2label(lv, number)}」，請確認")
+                new_label = int2label(lv, number)
                 if m and m.re is PREFIX[lv]:
-                    if cn2int(m.group(1)) != counters[lv]:
+                    if original != number:
                         flags.add(f"編號改變：原「{m.group(0).strip()}」→ 新「{new_label}」，請確認文中引用")
                 elif m:
                     flags.add(f"原編號「{m.group(0).strip()}」與判定的{lv}級格式不同，已改為「{new_label}」")
+                elif original and original != number:
+                    flags.add(f"編號改變：原「{int2label(lv, original)}」→ 新「{new_label}」，請確認文中引用")
             elif role in STRUCT:
                 cur_level = 1
                 counters = [0] * 6
@@ -1186,6 +1223,7 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                 report.append((f"表格{t}", "；".join(sorted(flags))))
 
     struct_note = apply_struct(doc, struct_list, flags_by_i, ordered, para_obj)
+    restarts = apply_restarts(doc, ordered, numbers, para_obj)
     run_checks(doc_type, ordered, flags_by_i)
     kinds, infos = ["main"] + [k for _, k, _ in starts], [None] + [x for _, _, x in starts]
     if starts:
@@ -1235,6 +1273,8 @@ def generate(ex, lb, out_path, *, estimate_only=False):
             f.write(f"- 附件：{', '.join('附件'+str(a['no']) for a in attachments)}，各自獨立編碼「附件Z-X」\n")
         if struct_note:
             f.write(f"- 單元／章／節：{struct_note}\n")
+        if restarts:
+            f.write(f"- 原稿有 {restarts} 處重新編號，已照原稿重新起算\n")
         if ex.get("has_landscape_section"):
             f.write("- 來源有橫向頁面，已統一改為直向，請確認\n")
         f.write("\n## 需確認的項目（已同步標成 Word 註解）\n\n")

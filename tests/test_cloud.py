@@ -10,7 +10,7 @@ from unittest import mock
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from scripts import cloud, basic, build, track
+from scripts import cloud, basic, build, extract, track
 from scripts.basic import W
 
 BASE = "範例事業集團\n文件管理規範－第二版\n2026年03月4日\n壹、目的\n內文不可出現在摘要裡。\n一、檢查\n"
@@ -291,7 +291,7 @@ class CloudTests(unittest.TestCase):
 
     def test_version(self):
         got = cloud.version()
-        self.assertRegex(got, r"^\d{4}-\d\d-\d\d-[0-9a-f]{8}$")
+        self.assertRegex(got, cloud.VERSION + "-[0-9a-f]{8}$")
         with tempfile.TemporaryDirectory() as tmp:
             for name in cloud.FILES:
                 (Path(tmp)/name).parent.mkdir(parents=True, exist_ok=True)
@@ -439,16 +439,124 @@ class CloudTests(unittest.TestCase):
         res = cloud.run(self.src, self.root/"est", estimate=True)
         self.assertIsNone(res["pdf_preview"])
 
-    def test_unsupported(self):
-        src=self.root/"unsupported.docx"
-        with ZipFile(basic.TEMPLATE) as z, ZipFile(src,"w") as out:
+    def patched(self, name, edits, base=None):
+        """改寫範本或指定檔案的內部 XML，存成測試檔。"""
+        src = self.root/name
+        with ZipFile(io.BytesIO(base) if base else basic.TEMPLATE) as z, ZipFile(src, "w") as out:
             for key in z.namelist():
-                blob=z.read(key)
-                if key=="word/document.xml":
-                    blob=blob.replace(b"<w:body>",b"<w:body><w:sdt/>",1)
-                out.writestr(key,blob)
-        with self.assertRaisesRegex(ValueError,"區塊"):
+                blob = z.read(key)
+                for part, old, new in edits:
+                    if part == key:
+                        self.assertIn(old, blob)
+                        blob = blob.replace(old, new, 1)
+                out.writestr(key, blob)
+        return src
+
+    def test_unsupported(self):
+        src = self.patched("unsupported.docx", [("word/document.xml", b"<w:body>", b"<w:body><w:p><w:r><w:pict/></w:r></w:p>")])
+        with self.assertRaisesRegex(ValueError,"無法處理"):
             cloud.run(src,self.out)
+
+    # ---- 保留原樣的內容 ----
+
+    TOC = (b'<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TOC \\o "1-3" </w:instrText></w:r>'
+           b'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>TOC-1</w:t></w:r></w:p>'
+           b'<w:p><w:r><w:t>TOC-2</w:t></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>')
+
+    def test_table_of_contents_is_kept(self):
+        """自動目錄保留原樣，不當成內文，也不影響其他段落。包在控制項裡或直接放在內文都一樣。"""
+        for name, block in (("toc1", b"<w:sdt><w:sdtContent>" + self.TOC + b"</w:sdtContent></w:sdt>"), ("toc2", self.TOC)):
+            source = basic.text_docx(BASE)
+            src = self.patched(name + ".docx", [("word/document.xml", b"<w:p>", block + b"<w:p>")], source)
+            r = cloud.run(src, self.root/name)
+            self.assertTrue(r["verified"])
+            self.assertTrue(any("目錄" in n for n in r["notes"]))
+            self.assertEqual(r["doc_type"], "規範類")
+            body = self.xml(dict(docx=self.settled(r["docx"], True))).find(W+"body")
+            kept = body.find(W+"sdt/"+W+"sdtContent") if name == "toc1" else body
+            self.assertEqual([build.para_text(p) for p in kept.findall(W+"p")][:3], ["TOC-1", "TOC-2", ""])
+            self.assertEqual([p.find(W+"pPr") for p in kept.findall(W+"p")][:3], [None]*3)
+            self.assertEqual([build.para_text(p) for p in body.findall(W+"p")][-3:], ["目的", "內文不可出現在摘要裡。", "檢查"])
+
+    def test_header_and_footnotes_are_kept(self):
+        note = b'<w:r><w:rPr><w:vertAlign w:val="superscript"/><w:sz w:val="16"/></w:rPr><w:footnoteReference w:id="2"/></w:r></w:p>'
+        header = f'<w:hdr xmlns:w="{W[1:-1]}"><w:p><w:r><w:t>頁首文字</w:t></w:r></w:p></w:hdr>'.encode()
+        source = basic.text_docx(BASE)
+        src = self.patched("kept.docx", [("word/document.xml", b"</w:p>", note)], source)
+        with ZipFile(src, "a") as z:
+            z.writestr("word/header9.xml", header)
+        r = cloud.run(src, self.out)
+        files = track.unpack(Path(r["docx"]).read_bytes())
+        self.assertEqual(files["word/header9.xml"], header)
+        self.assertIn(b'<w:sz w:val="16" /></w:rPr><w:footnoteReference', files["word/document.xml"])
+        self.assertTrue(any("頁首" in n for n in r["notes"]))
+
+    def test_large_pictures_are_restored(self):
+        """圖片總量超過上限時先用小圖排版，成品裡的圖片要和原檔相同。"""
+        picture = b"not really a picture" * 100
+        src = self.root/"big.docx"
+        src.write_bytes(basic.text_docx(BASE))
+        with ZipFile(src, "a") as z:
+            z.writestr("word/media/image1.png", picture)
+        with mock.patch.object(cloud, "MAX_PICTURES_MB", 0):
+            data, pictures = cloud.shrink(src)
+            self.assertEqual(pictures, ("word/media/image1.png",))
+            self.assertNotIn(picture, data)
+            r = cloud.run(src, self.out)
+        self.assertEqual(track.unpack(Path(r["docx"]).read_bytes())["word/media/image1.png"], picture)
+
+    # ---- 編號 ----
+
+    def test_auto_level(self):
+        for fmt, text, level in (("ideographLegalTraditional", "%1、", "h1"), ("taiwaneseCountingThousand", "%2、", "h2"),
+                                 ("chineseCountingThousand", "(%3)", "h3"), ("decimal", "%4.", "h4"), ("decimal", "（%1）", "h5"),
+                                 ("taiwaneseCountingThousand", "第%2章", "chapter"), ("decimal", "%1.%2", None),
+                                 ("bullet", "\uf06c", None), ("lowerLetter", "%1.", "deeper")):
+            self.assertEqual(extract.auto_level(fmt, text), level, (fmt, text))
+
+    @unittest.skipUnless(build.Document, "自動編號需要 python-docx")
+    def test_numbering_is_kept(self):
+        """自動編號與手打編號重新從頭開始時，照原稿重新起算，前後層級不受影響。"""
+        from docx import Document
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+        doc = Document()
+        numbering = doc.part.numbering_part.element
+        first = numbering.find(build.qn("w:num"))
+        first.addprevious(parse_xml(f'<w:abstractNum {nsdecls("w")} w:abstractNumId="70"><w:lvl w:ilvl="0"><w:start w:val="1"/>'
+                                    '<w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>'))
+        for n in (71, 72):
+            numbering.append(parse_xml(f'<w:num {nsdecls("w")} w:numId="{n}"><w:abstractNumId w:val="70"/><w:lvlOverride w:ilvl="0">'
+                                       '<w:startOverride w:val="1"/></w:lvlOverride></w:num>'))
+        want = []
+        for text, num, label in (("範例事業集團", 0, 0), ("文件管理規範", 0, 0), ("2026/3/4", 0, 0), ("壹、目的", 0, 1), ("一、甲", 0, 1),
+                                 ("項目", 71, 1), ("項目", 71, 2), ("說明文字。", 0, 0), ("項目", 72, 1), ("項目", 72, 2), ("二、乙", 0, 2),
+                                 ("貳、範圍", 0, 2), ("一、丙", 0, 1), ("一、重新開始", 0, 1), ("二、丁", 0, 2), ("參、附則", 0, 3)):
+            p = doc.add_paragraph(text)
+            if num:
+                p._p.get_or_add_pPr().append(parse_xml(f'<w:numPr {nsdecls("w")}><w:ilvl w:val="0"/><w:numId w:val="{num}"/></w:numPr>'))
+            want.append(label)
+        src = self.root/"numbers.docx"
+        doc.save(src)
+        r, res = self.make(src)
+        self.assertEqual((r["need_confirm"], r["reasons"]), (0, {}))
+        out = Document(res["docx"])
+        shown = build.source_numbers(out)
+        self.assertEqual([shown.get(p._p, 0) for p in out.paragraphs], want)
+        again = cloud.run(res["docx"], self.root/"again")
+        marks = track.unpack(Path(again["docx"]).read_bytes())["word/document.xml"]
+        self.assertIsNone(re.search(rb"<w:(\w+Change|ins|del) ", marks))
+
+    def test_version_ignores_quotes(self):
+        """有的平台儲存 Skill 時會改動說明欄的引號，版本碼不應該因此不同。"""
+        got = cloud.version()
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in cloud.FILES:
+                (Path(tmp)/name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp)/name).write_bytes((cloud.HOME/name).read_bytes().replace(
+                    b"\nname: company-doc-format", b'\nname: "company-doc-format"'))
+            with mock.patch.object(cloud, "HOME", Path(tmp)):
+                self.assertEqual(cloud.version(), got)
 
     def test_no_written_fulltext(self):
         self.src.write_text(BASE+"不可輸出的識別碼\n"*501, encoding="utf-8")

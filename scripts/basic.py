@@ -33,28 +33,53 @@ def read_xml(data):
         if b"<!DOCTYPE" in xml.upper():
             raise ValueError("不支援含 DTD 的文件。")
         body = ET.fromstring(xml).find(W + "body")
-        for el in [e for e in (body if body is not None else ()) if e.tag in MARKERS]:
+        parts = [xml] + [z.read(n) for n in z.namelist() if re.match(r"word/(header|footer|footnotes|endnotes)\d*\.xml$", n)]
+        if any(re.search(rb"<w:(ins|del|moveFrom|moveTo|(pPr|rPr|tblPr|trPr|tcPr|sectPr)Change)[ >]", part) for part in parts):
+            raise ValueError("原檔已有追蹤修訂。請先在 Word 接受或拒絕全部變更，再重新排版。")
+        kept = [e for e in (body if body is not None else ()) if e.tag == W+"sdt"]      # 目錄、封面等整塊內容保留原樣
+        for el in kept + [e for e in (body if body is not None else ()) if e.tag in MARKERS]:
             body.remove(el)
         if body is None or any(el.tag not in (W+"p", W+"tbl", W+"sectPr") for el in body):
             raise ValueError("文件包含無法保留的區塊。請改交一般 Word 段落或純文字。")
         tags = {el.tag.rsplit("}", 1)[-1] for el in body.iter()}
-        if tags & {"ins", "del", "moveFrom", "moveTo"} or any(t.endswith("Change") and t != "tblGridChange" for t in tags):
-            raise ValueError("原檔已有追蹤修訂。請先在 Word 接受或拒絕全部變更，再重新排版。")
+        if kept:
+            tags.add("keptBlock")
         unsupported = tags.intersection({"sdt", "oMath", "oMathPara", "txbxContent",
-                                         "footnoteReference", "endnoteReference", "object", "chart",
-                                         "pict", "altChunk", "instrText", "fldSimple"})
+                                         "object", "chart", "pict", "altChunk"})
         if unsupported:
-            raise ValueError("含目錄等欄位、註腳、文字方塊、圖表或其他無法處理的物件，未排版。請改用移除這些內容的副本。")
+            raise ValueError("含文字方塊、圖表、公式或其他無法處理的物件，未排版。請改用移除這些內容的副本。")
         for name in z.namelist():
             if re.match(r"word/(header|footer)\d+\.xml$", name):
                 text = "".join(t.text or "" for t in ET.fromstring(z.read(name)).iter(W + "t"))
-                if name.startswith("word/header") and text:
-                    raise ValueError("含自訂頁首文字，請先另存移除頁首的副本或只檢查。")
+                if name.startswith("word/header") and text.strip():
+                    tags.add("headerText")
                 if name.startswith("word/footer") and PAGE_WORDS.sub("", text):
                     tags.add("footerText")
             if name == "word/settings.xml" and b"<w:evenAndOddHeaders" in z.read(name):
                 tags.add("evenAndOdd")
         return body, tags
+
+
+def fixed_paragraphs(body, styles):
+    """找出目錄、圖表目錄、索引等由 Word 產生的段落，回傳段落元素的清單。這些段落保留原樣，不重新排版。"""
+    names = {s.get(W+"styleId"): (s.find(W+"name").get(W+"val") or "").lower() for s in styles.findall(W+"style")
+             if s.find(W+"name") is not None}
+    result, depth, table = [], 0, None
+    for p in body.findall(W+"p"):
+        style = p.find(f"{W}pPr/{W}pStyle")
+        name = names.get(style.get(W+"val"), "") if style is not None else ""
+        inside = table is not None
+        for el in p.iter():
+            if el.tag == W+"fldChar":
+                kind = el.get(W+"fldCharType")
+                depth += (kind == "begin") - (kind == "end")
+                if table is not None and depth < table:
+                    table = None
+            elif el.tag == W+"instrText" and table is None and (el.text or "").split()[:1] in (["TOC"], ["INDEX"]):
+                table, inside = depth, True
+        if inside or re.match(r"toc |table of figures|index ", name):
+            result.append(p)
+    return result
 
 
 def inspect(body, tags):
@@ -189,7 +214,7 @@ def generate(ex, lb, out_path):
             table(body, b, headers[b["t"]])
             continue
         i, text = b["i"], b["text"]
-        if not text.strip():
+        if not text.strip() or roles[i] == "keep":
             continue
         role = roles[i]
         ordered.append((i, role, text))

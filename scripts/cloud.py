@@ -4,12 +4,13 @@ import hashlib
 import io
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile, BadZipFile
+from zipfile import ZipFile, ZipInfo, BadZipFile, ZIP_DEFLATED, ZIP_STORED
 
 if __package__:
     from . import basic, build as fmt, extract, track
@@ -19,7 +20,7 @@ else:
     import extract
     import track
 
-VERSION = "2026-12-31"
+VERSION = "2026-12-31b"
 HOME = Path(__file__).resolve().parent.parent
 # 技能的全部檔案，各平台都用同一份；company.json 是公司自己的設定，不在內
 FILES = ("SKILL.md", "spec-summary.md", "sample.txt", "scripts/cloud.py", "scripts/basic.py",
@@ -39,6 +40,10 @@ DATE_START = re.compile(r"^(中華民國|民國|西元)?\s*\d{2,4}\s*[/年.\-]")
 HEADING_CHARS = 20         # 沒有編號、不超過這個字數的短句，才檢查是否像標題
 CONFIRM = "需確認，"
 LIMIT = 24
+MAX_FILE_MB = 1024         # 來源檔上限
+MAX_PICTURES_MB = 48       # 圖片總量超過時，排版期間先用小圖代替，最後再放回原圖
+PIXEL = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+                      "0000000d49444154789c6360000002000001e221bc330000000049454e44ae426082")
 
 
 def version():
@@ -48,6 +53,8 @@ def version():
         data = (HOME/name).read_bytes()
         if not name.endswith(".docx"):
             data = data.replace(b"\r\n", b"\n")
+        if name == "SKILL.md":           # 有的平台儲存時會改動名稱與說明的引號
+            data = re.sub(rb'(?m)^(name|description): "(.*)"$', rb"\1: \2", data)
         total.update(name.encode() + hashlib.sha256(data).digest())
     return f"{VERSION}-{total.hexdigest()[:8]}"
 
@@ -67,26 +74,72 @@ def from_doc(data):
             raise ValueError("舊版 .doc 轉換失敗。請用 Word 另存為 .docx。") from None
 
 
-def read_source(path, data):
-    """回傳 (段落清單, 用到的 Word 標記, .docx 內容)。.doc 和純文字先轉成 .docx。"""
-    ext = path.suffix.lower()
+def shrink(source):
+    """讀取 .docx。圖片總量太大時先換成小圖，省記憶體和時間。回傳 (內容, 被換掉的圖片檔名)。"""
+    with ZipFile(source) as z:
+        pictures = {i.filename: i.file_size for i in z.infolist() if i.filename.startswith("word/media/")}
+        if sum(pictures.values()) <= MAX_PICTURES_MB*1024*1024:
+            return (source.read_bytes() if isinstance(source, Path) else source.getvalue()), ()
+        out = io.BytesIO()
+        with ZipFile(out, "w", ZIP_DEFLATED) as small:
+            for i in z.infolist():
+                if not i.is_dir():
+                    small.writestr(i.filename, PIXEL if i.filename in pictures else z.read(i))
+    return out.getvalue(), tuple(pictures)
+
+
+def write_docx(target, data, source, pictures):
+    """寫出成品。圖片換過時，從原檔逐一放回並核對。"""
+    if not pictures:
+        return write_new(target, data)
+    if target.is_symlink() or target.exists():
+        raise ValueError("同名檔案已存在，請另選輸出資料夾。")
+    names = set(pictures)
+    with ZipFile(source) as old, ZipFile(io.BytesIO(data)) as new, ZipFile(target, "x", ZIP_DEFLATED) as out:
+        for i in new.infolist():
+            if i.filename not in names:
+                out.writestr(i.filename, new.read(i))
+                continue
+            info = ZipInfo(i.filename)
+            info.compress_type = ZIP_STORED if re.search(r"\.(png|jpe?g|gif)$", i.filename, re.I) else ZIP_DEFLATED
+            info.file_size = old.getinfo(i.filename).file_size
+            with old.open(i.filename) as a, out.open(info, "w") as b:
+                shutil.copyfileobj(a, b, 1024*1024)
+    with ZipFile(source) as old, ZipFile(target) as out:
+        same = all(old.getinfo(n).CRC == out.getinfo(n).CRC for n in names)
+    if not same:
+        target.unlink()
+        raise ValueError("圖片放回後和原檔不同，未交付排版檔。")
+
+
+def read_source(path):
+    """回傳 (段落清單, 用到的 Word 標記, .docx 內容, 原 .docx, 被換掉的圖片)。.doc 和純文字先轉成 .docx。"""
+    ext, original = path.suffix.lower(), path
     if ext == ".doc":
-        data = from_doc(data)
+        original = io.BytesIO(from_doc(path.read_bytes()))
     elif ext in (".txt", ".md"):
-        text = data.decode("utf-8-sig")
+        text = path.read_bytes().decode("utf-8-sig")
         if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text):
             raise ValueError("輸入文字含 Word 不支援的控制字元。")
-        data = basic.text_docx(text)
+        original = io.BytesIO(basic.text_docx(text))
     elif ext != ".docx":
         raise ValueError("只接受 .docx、.doc 及 UTF-8 的 .txt、.md。")
+    data, pictures = shrink(original)
     body, tags = basic.read_xml(data)
     if fmt.Document is None:
         ex = basic.inspect(body, tags)
     else:
-        ex = extract.inspect_docx(fmt.Document(io.BytesIO(data)), io.BytesIO(data))
+        doc = fmt.Document(io.BytesIO(data))
+        ex = extract.inspect_docx(doc, io.BytesIO(data), fmt.source_numbers(doc))
         ex["original_images"] = sum(1 for _ in body.iter(basic.W+"drawing"))
+    with ZipFile(io.BytesIO(data)) as z:
+        styles = ET.fromstring(z.read("word/styles.xml")) if "word/styles.xml" in z.namelist() else ET.Element("none")
+    paragraphs = {id(p): i for i, p in enumerate(body.findall(basic.W+"p"))}
+    fixed = basic.fixed_paragraphs(body, styles)
+    ex["fixed"] = sorted(paragraphs[id(p)] for p in fixed)
+    ex["original_images"] = ex.get("original_images", 0) - sum(1 for p in fixed for _ in p.iter(basic.W+"drawing"))
     ex["original_tables"] = table_text(body)
-    return ex, tags, data
+    return ex, tags, data, original, pictures
 
 
 def doc_type(title):
@@ -166,7 +219,7 @@ def guess(b, n, after=None):
     if g == "date" or is_date_line(text):
         return "date", "日期候選" if n <= 4 or after is None else CONFIRM + "日期不在文件開頭或結尾"
     if g in fmt.STRUCT or g in {"h1", "h2", "h3", "h4", "h5"}:
-        return g, "原樣式／自動編號" if b.get("auto_num") else "依編號，請核對層級"
+        return g, "依原樣式或自動編號" if b.get("auto_num") else "依編號，請核對層級"
     if g in ("deeper", "auto-numbered?") or b.get("auto_num"):
         return "flag", "自動編號或超過五級，請指定層級"
     if n < 3 and doc_type(text):
@@ -191,8 +244,10 @@ def plan(ex, changes):
     labels = dict(paragraphs=[], tables=[], attachments=[], doc_type=None)
     rows, used = [], set()
     n, counters = 0, [0]*6
-    starts, rejected = attachment_starts(ex["blocks"], changes)
-    blocks = ex["blocks"]
+    fixed = set(ex.get("fixed", ()))
+    labels["paragraphs"].extend(dict(i=i, role="keep") for i in sorted(fixed))
+    blocks = [b for b in ex["blocks"] if b["kind"] == "table" or b["i"] not in fixed]
+    starts, rejected = attachment_starts(blocks, changes)
     for at, b in enumerate(blocks):
         if b["kind"] == "table":
             key = f'T{b["t"]+1}'
@@ -230,10 +285,16 @@ def plan(ex, changes):
             counters = [0]*6
         if role.startswith("h"):
             level = int(role[1])
-            counters[level] += 1
-            counters[level+1:] = [0]*(5-level)
-            expected = fmt.int2label(level, counters[level])
-            if b.get("style") not in extract.STYLE_ROLES and (b.get("auto_num") or not text.startswith(expected)):
+            m = fmt.PREFIX[level].match(text)
+            original = fmt.cn2int(m[1]) if m else b.get("auto_no")
+            number = fmt.next_number(counters, level, original)
+            expected = fmt.int2label(level, number)
+            known = b.get("style") in extract.STYLE_ROLES        # 已經套過規範樣式
+            if b.get("auto_num") and not m:
+                changed = not known if original is None else original != number or not known and b["auto_level"] != role
+            else:
+                changed = not known and not text.startswith(expected)
+            if changed:
                 reason = "需確認，自動編號預計為 " + expected
         if b.get("auto_num") and role not in fmt.STRUCT and not role.startswith("h"):
             reason = "需確認，原自動編號會消失，請指定為標題或確認只留內文"
@@ -254,10 +315,14 @@ def needs_confirm(row):
     return "需確認" in row[3] or row[2] == "待判斷"
 
 
-def notes_for(ex, lb, tags, count_pages=False):
+def notes_for(ex, lb, tags, count_pages=False, pictures=()):
     result = []
     if fmt.Document is None:
-        result.append("基本模式：表格改為等寬，編號自一開始，不新增分章換頁。")
+        result.append("基本模式：表格改為等寬，編號依序遞增，不新增分章換頁。")
+    if "keptBlock" in tags or ex.get("fixed"):
+        result.append("目錄等內容保留原樣。接受修訂後，請在 Word 的目錄上按右鍵，選「更新功能變數」。")
+    if "headerText" in tags:
+        result.append("原頁首保留，沒有排版。")
     if "footerText" in tags:
         result.append("原頁尾有頁碼以外的文字，已用修訂換成公司頁碼。")
     if "evenAndOdd" in tags:
@@ -268,9 +333,20 @@ def notes_for(ex, lb, tags, count_pages=False):
         result.append(f'{len(lb["tables"])} 個表格的標題列數由程式假設為 1 列，請核對。')
     if not lb["doc_type"]:
         result.append("文件類型未判定，略過類別用語檢查。")
-    result.append("頁數由 LibreOffice 轉檔計算，並附 PDF 預覽。Word 可能差 1 頁，請核對頁碼與換頁。" if count_pages
+    if pictures:
+        result.append("圖片很多，頁數以外框大小計算，不附 PDF 預覽。成品裡的圖片和原檔相同。")
+    result.append(("頁數由 LibreOffice 轉檔計算" + ("。" if pictures else "，並附 PDF 預覽。") + "Word 可能差 1 頁，請核對頁碼與換頁。") if count_pages
                   else "頁數粗估，請用 Word 核對頁碼與換頁。")
     return result
+
+
+def reasons(rows):
+    """各種待確認原因的段落數，由多到少。文件很長時不用逐筆看。"""
+    count = {}
+    for r in rows:
+        name = re.sub(r"預計為.*|附件 \d+ ", "", r[3].replace(CONFIRM, "")) or r[2]
+        count[name] = count.get(name, 0) + 1
+    return dict(sorted(count.items(), key=lambda x: -x[1]))
 
 
 def doubt_comments(blocks, rows):
@@ -296,7 +372,7 @@ def check_only(ex, lb):
     fmt.report.clear()
     fmt.comments.clear()
     fmt.run_checks(lb["doc_type"], [(b["i"], role_map[b["i"]], b["text"]) for b in ex["blocks"]
-                                    if b["kind"] == "p" and b["text"].strip()], {})
+                                    if b["kind"] == "p" and b["text"].strip() and role_map[b["i"]] != "keep"], {})
     lines = ["# 段落檢查報告", "", f"文件類型：{lb['doc_type'] or '未判定'}。只檢查標題、日期與層級，不含原檔字型、縮排與實際頁數。", ""]
     lines += [f"- {loc}：{msg}" for loc, msg in fmt.report] or ["- 無"]
     return "\n".join(lines) + "\n"
@@ -330,7 +406,7 @@ def verify(data, ex, lb):
         roles = {p["i"]: p["role"] for p in lb["paragraphs"]}
         expected = []
         for b in ex["blocks"]:
-            if b["kind"] != "p":
+            if b["kind"] != "p" or roles[b["i"]] == "keep":
                 continue
             text = b["text"]
             role = roles[b["i"]]
@@ -352,9 +428,9 @@ def run(source, folder, fixes=None, check=False, estimate=False):
     """判定段落、排版，輸出帶追蹤修訂的 Word 檔與檢查報告。check=True 只輸出檢查報告。
     有 LibreOffice 和 pypdf 時實際轉檔算頁數並附 PDF 預覽，estimate=True 則一律用估算。"""
     source, folder = Path(source), Path(folder)
-    if source.stat().st_size > 48*1024*1024:
-        raise ValueError("檔案超過 48 MiB，請分卷處理。")
-    ex, tags, data = read_source(source, source.read_bytes())
+    if source.stat().st_size > MAX_FILE_MB*1024*1024:
+        raise ValueError(f"檔案超過 {MAX_FILE_MB} MB，請分卷處理。")
+    ex, tags, data, original, pictures = read_source(source)
     lb, rows = plan(ex, fixes or {})
     if fmt.Document is None and lb["attachments"] and not check:
         raise ValueError("此文件含附件，獨立頁碼需要已有 python-docx 的環境。可以只檢查，或換到支援的平台。")
@@ -362,8 +438,8 @@ def run(source, folder, fixes=None, check=False, estimate=False):
     doubts = [r for r in rows if needs_confirm(r)]
     info = dict(version=version(), engine="python-docx" if fmt.Document else "標準庫＋Word 範本",
                 doc_type=lb["doc_type"], paragraphs=len(lb["paragraphs"]), tables=len(lb["tables"]),
-                need_confirm=len(doubts), rows=[[r[0], r[2], r[3]] for r in doubts[:LIMIT]],
-                notes=[] if check else notes_for(ex, lb, tags, count_pages))
+                need_confirm=len(doubts), reasons=reasons(doubts), rows=[[r[0], r[2], r[3]] for r in doubts[:LIMIT]],
+                notes=[] if check else notes_for(ex, lb, tags, count_pages, pictures))
     folder.mkdir(exist_ok=True, parents=True)
     target = folder / (source.stem + "_排版.docx")
     report = folder / (target.stem + "_檢查報告.md")
@@ -382,11 +458,11 @@ def run(source, folder, fixes=None, check=False, estimate=False):
         finally:
             tempfile.tempdir = system_tmp
         clean = Path(dest).read_bytes()
-        pdf = Path(result["pdf_preview"]).read_bytes() if result["pdf_preview"] else None
+        pdf = Path(result["pdf_preview"]).read_bytes() if result["pdf_preview"] and not pictures else None
         verify(clean, ex, lb)
-        output = track.track(data, clean, result.pop("kept"), fmt.comments + doubt_comments(ex["blocks"], rows))
+        output = track.track(data, clean, result.pop("kept"), fmt.comments + doubt_comments(ex["blocks"], rows), ex["fixed"])
         summary = Path(result["report"]).read_bytes() + judgement(rows).encode("utf-8")
-        write_new(target, output)
+        write_docx(target, output, original, pictures)
         write_new(report, summary)
         if pdf:
             write_new(preview, pdf)
