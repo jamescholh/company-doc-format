@@ -1,9 +1,9 @@
 """由同一份原始檔產生各平台的安裝包，也可直接更新本機的技能資料夾。
 
 python3 -B tools/package.py                     產生 dist/ 的兩個公開下載包
-python3 -B tools/package.py --install 資料夾     另外把技能檔案複製到指定資料夾，並核對版本
+python3 -B tools/package.py --install 資料夾     只把技能檔案複製到指定資料夾並核對版本，不動 dist/
 
-專案根目錄有 company.json 時，另外產生含公司設定的 company-doc-format.skill。
+專案根目錄有 company.json 時，打包會另外產生含公司設定的 company-doc-format.skill，安裝則一併複製。
 company.json 和 .skill 已列入 .gitignore，不會提交，也不會放進公開下載包。
 """
 from pathlib import Path
@@ -68,6 +68,4 @@ if __name__ == "__main__":
     p.add_argument("--install", type=Path, metavar="資料夾")
     args = p.parse_args()
     print("版本", version())
-    package(args.directory)
-    if args.install:
-        install(args.install)
+    install(args.install) if args.install else package(args.directory)
