@@ -546,13 +546,50 @@ class CloudTests(unittest.TestCase):
                                  ("bullet", "\uf06c", None), ("lowerLetter", "%1.", "deeper")):
             self.assertEqual(extract.auto_level(fmt, text), level, (fmt, text))
 
-    def test_typed_numbers(self):
-        """重新從頭開始、或接續前面出現過的號碼時照原稿；漏號才改並提醒。"""
+    def test_numbers_follow_the_source(self):
+        """號碼一律照原稿，接不上前面的號碼時才提醒。中間隔了較高層的標題，接著往下編也算接得上。"""
         n = build.Numbering()
-        got = [n.next(2, x)[0] for x in (1, 2, 1, 2, 3, 3, 5)]
-        self.assertEqual(got, [1, 2, 1, 2, 3, 3, 4] if build.Document else [1, 2, 3, 4, 5, 6, 7])
+        steps = [(2, 1), (2, 2), (2, 1), (2, 2), (2, 3), (4, 1), (3, 1), (4, 2), (2, 4), (4, 3), (2, 9), (4, 8)]
+        got = [n.next(level, number) for level, number in steps]
         if build.Document:
-            self.assertEqual([n.next(4, x, auto=True) for x in (1, 2, 7, 8)], [(1, False), (2, False), (7, True), (8, False)])
+            self.assertEqual([x for x, _ in got], [x for _, x in steps])
+            self.assertEqual([i for i, (_, broken) in enumerate(got) if broken], [10, 11])
+        else:
+            self.assertEqual([x for x, _ in got], [1, 2, 3, 4, 5, 1, 1, 1, 6, 1, 7, 1])
+
+    def test_skipped_number_is_reported(self):
+        rows, r = self.roles(BASE + "三、漏號\n")
+        self.assertEqual(r["need_confirm"], 1)
+        self.assertIn("編號不連續，照原稿保留" if build.Document else "編號改變", rows["P7"][1])
+        made = cloud.run(self.src, self.root/"skip")
+        files = track.unpack(Path(made["docx"]).read_bytes())
+        self.assertIn("「三、」" if build.Document else "二、", files["word/comments.xml"].decode())
+        self.assertIn(b"commentReference", files["word/document.xml"])
+
+    def test_captions_are_not_headings(self):
+        rows, _ = self.roles(BASE + "表1 借用紀錄\n說明文字在這裡結束。\n圖二、流程\n說明文字在這裡結束。")
+        self.assertFalse({"P7", "P9"} & set(rows))
+
+    @unittest.skipUnless(build.Document, "需要 python-docx")
+    def test_unnumbered_heading_stays_unnumbered(self):
+        """原稿套了標題樣式但沒有編號時，保留樣式、不加編號，後面的號碼也不受影響。"""
+        from docx import Document
+        doc = Document()
+        doc.styles.add_style("二級標題", 1)
+        for text in ("範例事業集團", "文件管理規範", "2026/3/4", "壹、目的", "一、甲", "沒有編號的標題", "二、乙"):
+            doc.add_paragraph(text, style="二級標題" if text.startswith("沒有") else None)
+        src = self.root/"styled.docx"
+        doc.save(src)
+        r, res = self.make(src)
+        self.assertEqual(r["need_confirm"], 0)
+        self.assertTrue(any("原稿沒有編號" in n for n in r["notes"]))
+        out = Document(res["docx"])
+        shown = build.source_numbers(out)
+        self.assertEqual([(p.style.name, shown.get(p._p)) for p in out.paragraphs[3:]],
+                         [("一級標題", 1), ("二級標題", 1), ("二級標題", None), ("二級標題", 2)])
+        fixed = cloud.run(src, self.root/"fixed", fixes={"P6": "h2"})
+        out = Document(self.settled(fixed["docx"], True))
+        self.assertEqual(build.source_numbers(out)[out.paragraphs[5]._p], 2)
 
     @unittest.skipUnless(build.Document, "自動編號需要 python-docx")
     def test_numbering_is_kept(self):

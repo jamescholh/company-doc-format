@@ -102,11 +102,13 @@ def inspect(body, tags):
             sid = style.get(W + "val", "") if style is not None else ""
             guess = styles.get(sid, extract.guess_level(text))
             auto = sid in styles and guess != "date"
-            if el.find(".//" + W + "numPr") is not None or sid.lower().startswith("list"):
+            cancelled = el.find(f"{W}pPr/{W}numPr/{W}numId")
+            unnumbered = cancelled is not None and cancelled.get(W + "val") == "0" and guess.startswith("h")
+            if el.find(".//" + W + "numPr") is not None and not unnumbered or sid.lower().startswith("list"):
                 auto = True
                 if guess == "body":
                     guess = "auto-numbered?"
-            blocks.append(dict(kind="p", i=pi, text=text, style=names.get(sid, sid), guess=guess, auto_num=auto,
+            blocks.append(dict(kind="p", i=pi, text=text, style=names.get(sid, sid), guess=guess, auto_num=auto, unnumbered=unnumbered,
                                out_of_toc=fmt.leave_out_of_toc(el, names.get(sid, sid), text)))
             pi += 1
         elif el.tag == W + "tbl":
@@ -158,11 +160,13 @@ def pack(files, body):
     return output.getvalue()
 
 
-def paragraph(parent, style, text, in_toc=True):
+def paragraph(parent, style, text, in_toc=True, numbered=True):
     p = element(parent, "p")
     if style:
         props = element(p, "pPr")
         element(props, "pStyle", val=style)
+        if not numbered:
+            element(element(props, "numPr"), "numId", val=0)
         if not in_toc:
             element(props, "outlineLvl", val=9)
     r = element(p, "r")
@@ -240,7 +244,8 @@ def generate(ex, lb, out_path):
         else:
             style = {"group": "doctitle", "title": "doctitle", "date": "docdate",
                      "flag": "body5"}.get(role, f"body{level}")
-        paragraph(body, style, text.lstrip(" \u3000\t"), not (role.startswith("h") and b["out_of_toc"]))
+        paragraph(body, style, text.lstrip(" \u3000\t"), not (role.startswith("h") and b["out_of_toc"]),
+                  i not in lb.get("unnumbered", ()))
     pages = max(fmt.estimate_main_pages(None, ["main"], False, body=body), 1 + ex.get("breaks", 0))
     if pages == 1:
         for ref in last_section.findall(W+"footerReference"):

@@ -127,8 +127,10 @@ def inspect_docx(doc, docx_path, numbers=None):
             hint, level, ref = auto_num_hint(doc, p)
             g = guess_level(text)
             sname = p.style.name if p.style is not None else None
+            unnumbered = False
             if g in ("body", "empty") and text.strip() and sname in STYLE_ROLES:
                 g = STYLE_ROLES[sname]        # 公司範本樣式名稱
+                unnumbered = g.startswith("h") and not hint
             elif hint and g == "body":
                 g = level or "auto-numbered?"
             has_img = bool(el.findall(".//" + qn("w:drawing"))) or bool(el.findall(".//" + qn("w:pict")))
@@ -140,7 +142,7 @@ def inspect_docx(doc, docx_path, numbers=None):
                            "style": p.style.name if p.style is not None else None,
                            "align": raw_align(el),
                            "bold": bold, "auto_num": hint, "auto_no": numbers.get(el),
-                           "auto_level": level, "auto_ref": ref, "guess": g, "has_image": has_img})
+                           "auto_level": level, "auto_ref": ref, "unnumbered": unnumbered, "guess": g, "has_image": has_img})
             i += 1
         elif el.tag == qn("w:tbl"):
             tb = Table(el, doc)

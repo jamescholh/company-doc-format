@@ -492,26 +492,28 @@ def leave_out_of_toc(el, style_name, text):
 
 
 class Numbering:
-    """決定各級標題的號碼。Word 自動編號一律照原稿；手打編號重新從 1 開始，或接續同一層前面出現過的號碼時，也照原稿，
-    其餘（例如漏號）依序遞增並請使用者確認。"""
+    """決定各級標題的號碼。號碼一律照原稿，只在接不上前面的號碼時提醒；原稿沒有號碼時依序遞增。
+    基本模式不能指定起號，一律依序遞增。"""
 
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self.last, self.seen = [0] * 6, [set() for _ in range(6)]
+        self.last, self.seen, self.before = [0] * 6, [set() for _ in range(6)], [0] * 6
 
-    def next(self, level, original, auto=False):
-        """回傳 (號碼, 自動編號是否不連續)。"""
-        natural, seen = self.last[level] + 1, self.seen[level]
-        follows = original == 1 or original is not None and original - 1 in seen
-        keep = original and Document is not None and (auto or follows)
+    def next(self, level, original):
+        """回傳 (號碼, 是否接不上前面)。接得上是指：從 1 開始、比同一層前面出現過的號碼多 1，
+        或比上一段同層的最後一個號碼多 1（中間隔了較高層的標題）。"""
+        natural = self.last[level] + 1
+        keep = original and Document is not None
         number = original if keep else natural
+        follows = number in (1, natural) or number - 1 in self.seen[level] or number - 1 == self.before[level]
         self.last[level] = number
-        seen.add(number)
+        self.seen[level].add(number)
         for lower in range(level + 1, 6):
+            self.before[lower] = self.last[lower] or self.before[lower]
             self.last[lower], self.seen[lower] = 0, set()
-        return number, bool(keep and number != natural and not follows)
+        return number, bool(keep and not follows)
 
 
 def norm_fmt(fmt, txt):
@@ -1094,8 +1096,10 @@ def apply_restarts(doc, ordered, numbers, para_obj):
         if i not in numbers:
             continue
         lv, number = int(role[1]), numbers[i]
-        if number != shown[lv] + 1:
-            current, next_num, total = next_num, next_num + 1, total + 1
+        # 較低的層級先出現時（例如先「一、」後「壹、」），不同軟體對上一層的算法不同，也寫明起號
+        early = not shown[lv] and any(shown[lv+1:])
+        if number != shown[lv] + 1 or early:
+            current, next_num, total = next_num, next_num + 1, total + (number != shown[lv] + 1)
             starts = [(k, shown[k] + 1) for k in range(1, lv)] + [(lv, number)]
             numbering.append(parse_xml(
                 f'<w:num {nsdecls("w")} w:numId="{current}"><w:abstractNumId w:val="{ABS_ID}"/>' + "".join(
@@ -1161,6 +1165,7 @@ def generate(ex, lb, out_path, *, estimate_only=False):
     src_nums = source_numbers(src)
     styled = {s.style_id: s.name for s in src.styles}
     numbering = Numbering()
+    unnumbered = set(lb.get("unnumbered", ()))
     cur_level = 1
     ordered, flags_by_i, para_obj, start_elements, numbers = [], {}, {}, [], {}
     starts, dropped_breaks, in_att = [], [], False
@@ -1194,25 +1199,27 @@ def generate(ex, lb, out_path, *, estimate_only=False):
                     if m:
                         break
                 original = cn2int(m.group(1)) if m and m.re is PREFIX[lv] else None if m else src_nums.get(el)
-                number, broken = numbering.next(lv, original, auto=not m)
-                numbers[i] = number
+                numbered = i not in unnumbered
+                if numbered:
+                    number, broken = numbering.next(lv, original)
+                    numbers[i] = number
                 p = add_para(doc, HS(lv), el, src, True, flags)
                 strip_prefix(p._p, m.end() if m else 0)
+                if not numbered:              # 原稿有標題樣式但沒有編號，照原稿不加
+                    p._p.get_or_add_pPr().append(parse_xml(f'<w:numPr {nsdecls("w")}><w:numId w:val="0"/></w:numPr>'))
                 if leave_out_of_toc(el, styled.get(style_of(el)), text[m.end():] if m else text):
                     p._p.get_or_add_pPr().append(parse_xml(f'<w:outlineLvl {nsdecls("w")} w:val="9"/>'))
-                src_fmt = src_num_format(src, el)
+                src_fmt = src_num_format(src, el) if numbered else None
                 if src_fmt is not None and src_fmt != norm_fmt(LEVELS[lv][0], LEVELS[lv][1]):
                     flags.add(f"原 Word 自動編號字形與{lv}級規範不同，已改為「{int2label(lv, number)}」，請確認")
-                new_label = int2label(lv, number)
-                if m and m.re is PREFIX[lv]:
+                new_label = int2label(lv, number) if numbered else ""
+                if broken and numbered:
+                    flags.add(f"編號不連續：照原稿保留「{new_label}」，請確認")
+                elif m and m.re is PREFIX[lv]:
                     if original != number:
                         flags.add(f"編號改變：原「{m.group(0).strip()}」→ 新「{new_label}」，請確認文中引用")
                 elif m:
                     flags.add(f"原編號「{m.group(0).strip()}」與判定的{lv}級格式不同，已改為「{new_label}」")
-                elif broken:
-                    flags.add(f"編號不連續：照原稿保留「{new_label}」，請確認")
-                elif original and original != number:
-                    flags.add(f"編號改變：原「{int2label(lv, original)}」→ 新「{new_label}」，請確認文中引用")
             elif role in STRUCT:
                 cur_level = 1
                 numbering.reset()

@@ -20,7 +20,7 @@ else:
     import extract
     import track
 
-VERSION = "2026-12-31d"
+VERSION = "2026-12-31e"
 HOME = Path(__file__).resolve().parent.parent
 # 技能的全部檔案，各平台都用同一份；company.json 是公司自己的設定，不在內
 FILES = ("SKILL.md", "spec-summary.md", "sample.txt", "scripts/cloud.py", "scripts/basic.py",
@@ -37,6 +37,7 @@ ATT_TITLE_CHARS = 40       # 附件標題（不含編號）超過這個字數就
 DATE_WORDS = re.compile(r"制定|訂定|修訂|修正|發布|公布|更新|核定|施行|實施|生效|日期|最新|中華民國|民國|西元|"
                         rf"第\s*{NUM}\s*[次版]|[日版\s、，,；;：:／/|｜()（）.．]")
 DATE_START = re.compile(r"^(中華民國|民國|西元)?\s*\d{2,4}\s*[/年.\-]")
+CAPTION = re.compile(r"^(附?圖|附?表|照片|相片)\s*[\d一二三四五六七八九十]")
 HEADING_CHARS = 20         # 沒有編號、不超過這個字數的短句，才檢查是否像標題
 CONFIRM = "需確認，"
 LIMIT = 24
@@ -206,7 +207,7 @@ def attachment_starts(blocks, changes):
 
 def heading_like(text, after):
     """沒有編號的短句，後面接著內文、編號或表格時，可能是標題。"""
-    if (after is None or not 2 <= len(text) <= HEADING_CHARS or not re.search("[\u4e00-\u9fff]", text)
+    if (after is None or CAPTION.match(text) or not 2 <= len(text) <= HEADING_CHARS or not re.search("[\u4e00-\u9fff]", text)
             or text.endswith(tuple("。；，、;,.！？!?…")) or re.search("[：:]", text.rstrip("：: "))
             or text.rstrip("：: ").endswith(("如下", "如次", "例如"))):
         return False
@@ -250,7 +251,7 @@ def plan(ex, changes):
     labels = dict(paragraphs=[], tables=[], attachments=[], doc_type=None)
     rows, used = [], set()
     n, numbering = 0, fmt.Numbering()
-    labels["numbers"] = {}
+    labels.update(numbers={}, unnumbered=[])
     fixed = set(ex.get("fixed", ()))
     labels["paragraphs"].extend(dict(i=i, role="keep") for i in sorted(fixed))
     blocks = [b for b in ex["blocks"] if b["kind"] == "table" or b["i"] not in fixed]
@@ -290,19 +291,22 @@ def plan(ex, changes):
             reason = ("已修正，" if key in changes else CONFIRM) + f"附件 {no} 起點，會另起一節並獨立編頁碼"
         if role in fmt.STRUCT or role == "att_title":
             numbering.reset()
-        if role.startswith("h"):
+        if role.startswith("h") and b.get("unnumbered") and key not in changes:
+            labels["unnumbered"].append(i)
+            reason = "原稿沒有編號，照原稿不加"
+        elif role.startswith("h"):
             level = int(role[1])
             m = fmt.PREFIX[level].match(text)
             original = fmt.cn2int(m[1]) if m else b.get("auto_no")
-            number, broken = numbering.next(level, original, auto=not m)
+            number, broken = numbering.next(level, original)
             expected = fmt.int2label(level, number)
             known = b.get("style") in extract.STYLE_ROLES        # 已經套過規範樣式
             if b.get("auto_num") and not m:
                 changed = not known if original is None else original != number or not known and b["auto_level"] != role
             else:
-                changed = not known and not text.startswith(expected)
+                changed = not known and (m is None or original != number)
             if changed:
-                reason = "需確認，自動編號預計為 " + expected
+                reason = "需確認，編號改變，預計為 " + expected
             elif broken:
                 reason = "需確認，編號不連續，照原稿保留"
         if b.get("auto_num") and role not in fmt.STRUCT and not role.startswith("h"):
@@ -344,6 +348,8 @@ def notes_for(ex, lb, tags, count_pages=False, pictures=()):
         result.append("奇偶頁不同的頁尾已改成相同，這項設定不能用修訂還原。")
     if ex.get("has_landscape_section"):
         result.append("橫向頁面已用修訂改成直向。")
+    if lb["unnumbered"]:
+        result.append(f'{len(lb["unnumbered"])} 個標題在原稿沒有編號，照原稿不加。')
     if lb["tables"]:
         result.append(f'{len(lb["tables"])} 個表格的標題列數由程式假設為 1 列，請核對。')
     if not lb["doc_type"]:
@@ -359,7 +365,7 @@ def reasons(rows):
     """各種待確認原因的段落數，由多到少。文件很長時不用逐筆看。"""
     count = {}
     for r in rows:
-        name = re.sub(r"預計為.*|附件 \d+ ", "", r[3].replace(CONFIRM, "")) or r[2]
+        name = re.sub(r"，預計為.*|附件 \d+ ", "", r[3].replace(CONFIRM, "")) or r[2]
         count[name] = count.get(name, 0) + 1
     return dict(sorted(count.items(), key=lambda x: -x[1]))
 
@@ -367,6 +373,8 @@ def reasons(rows):
 def doubt_comments(blocks, rows):
     """拿不準的判定標成 Word 註解。標題編號的問題已由檢查規則另外標示，不重複。"""
     kinds = {ROLES[r] for r in ("body", "date", "group", "title", "att_title")}
+    if fmt.Document is None:
+        kinds |= {ROLES[f"h{n}"] for n in fmt.LEVELS}
     return [(int(key[1:]) - 1, f"程式判定為「{role}」，請確認：" + reason.replace(CONFIRM, ""))
             for key, _, role, reason in rows if key[0] == "P" and role in kinds and CONFIRM in reason]
 
